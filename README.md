@@ -2,6 +2,8 @@
 
 SmartMD is an Obsidian plugin for publishing Markdown, syncing notes, and reviewing AI edits before applying them. The interface defaults to English. Open Settings → SmartMD → Home → Language to switch to Simplified Chinese. The choice is saved locally on this device. This release requires Obsidian 1.15.1 or later.
 
+**Official website:** [English](https://md.smartkeep.me/) · [简体中文](https://md.smartkeep.cn/)
+
 ## Getting started
 
 - **AI editing.** In SmartMD settings, configure an OpenAI-compatible endpoint and model. Right-click a note or selection to open AI editing. Review suggestions before applying them. On Windows and Android, select one of your messages to see when it was sent and to copy it or undo the changes it applied. You can undo after restarting Obsidian for up to 72 hours. Later edits are preserved when they can be separated from the changes being undone. On Windows, you can also ask AI Editing in chat to move or rename notes and update links. Review the plan, then reply to apply it.
