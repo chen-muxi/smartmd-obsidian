@@ -1,5 +1,7 @@
 # SmartMD
 
+<img src="assets/smartmd-logo.png" alt="SmartMD MD logo" width="64" height="64">
+
 SmartMD is an Obsidian plugin for publishing Markdown, syncing notes, and reviewing AI edits before applying them. The interface defaults to English. Open Settings → SmartMD → Home → Language to switch to Simplified Chinese. The choice is saved locally on this device. This release requires Obsidian 1.15.1 or later.
 
 **Official website:** [English](https://md.smartkeep.me/) · [简体中文](https://md.smartkeep.cn/)
