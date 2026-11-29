@@ -1,3 +1,5 @@
+import { undoLifetime } from "./ai-message-undo";
+
 export const organizeAttachmentExtensions = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "pdf"]);
 
 export type OrganizeChange =
@@ -35,6 +37,8 @@ export type OrganizeRecord = {
     id: string;
     label: string;
     createdAt: number;
+    messageId?: string;
+    expiresAt?: number;
     state: "applying" | "applied" | "undoing" | "undone" | "partiallyUndone";
     changes: OrganizeChange[];
     completed: AppliedStep[];
@@ -54,7 +58,7 @@ export interface OrganizeHistory {
 }
 
 export function sameOrganizeRecord(left: OrganizeRecord | undefined, right: OrganizeRecord): boolean {
-    const values = (item: OrganizeRecord) => [item.version, item.id, item.label, item.createdAt, item.state, item.changes,
+    const values = (item: OrganizeRecord) => [item.version, item.id, item.label, item.createdAt, item.messageId, item.expiresAt, item.state, item.changes,
         item.completed, item.pending, item.undoTargets, item.undone, item.keptDirectories, item.keptEdits, item.restoredDirectories,
         item.remainingUndo, item.requiresReferenceReview];
     return !!left && JSON.stringify(values(left)) === JSON.stringify(values(right));
@@ -113,6 +117,7 @@ export function reverseOrganizeEdit(before: string, after: string, current: stri
     const right = after.slice(newEnd, newEnd + 40).split("\n")[0];
     if (!left && !right) return null;
     const context = left + changed + right;
+    if (after.indexOf(context) !== after.lastIndexOf(context)) return null;
     const position = current.indexOf(context);
     if (position < 0 || position !== current.lastIndexOf(context)) return null;
     const replaceAt = position + left.length;
@@ -136,7 +141,7 @@ export class OrganizeExecutor {
     }
 
     apply(label: string, changes: OrganizeChange[], signal?: AbortSignal,
-        onProgress?: (done: number, total: number) => void): Promise<OrganizeRecord> {
+        onProgress?: (done: number, total: number) => void, messageId?: string): Promise<OrganizeRecord> {
         return this.locked(async () => {
             if (!changes.length) throw new Error("没有要应用的改动。");
             const entries = await this.history.list();
@@ -144,7 +149,8 @@ export class OrganizeExecutor {
                 throw new Error("请先处理上次中断的整理。");
             }
             const record: OrganizeRecord = {
-                version: 1, id: crypto.randomUUID(), label, createdAt: Date.now(),
+                version: 1, id: crypto.randomUUID(), label, createdAt: Date.now(), messageId,
+                expiresAt: messageId ? Date.now() + undoLifetime : undefined,
                 state: "applying", changes, completed: [], undone: 0,
             };
             await this.planApply(record);
@@ -154,10 +160,15 @@ export class OrganizeExecutor {
                 await this.dispatch(record, await this.prepare(change), "apply");
                 onProgress?.(record.completed.length, changes.length);
             }
-            if (!record.completed.length || record.completed.length === changes.length) record.state = "applied";
+            if (!record.completed.length || record.completed.length === changes.length) this.finishApply(record);
             await this.history.save(record);
             return record;
         });
+    }
+
+    private finishApply(record: OrganizeRecord): void {
+        record.state = "applied";
+        if (record.messageId) record.expiresAt = Date.now() + undoLifetime;
     }
 
     private async planApply(record: OrganizeRecord): Promise<void> {
@@ -283,7 +294,7 @@ export class OrganizeExecutor {
             }
             if (record.state === "applying" && !record.requiresReferenceReview &&
                 (!record.completed.length || record.completed.length === record.changes.length)) {
-                record.state = "applied";
+                this.finishApply(record);
             } else if (record.state === "undoing" && !record.requiresReferenceReview && record.undone === record.undoTargets?.length) {
                 record.state = this.undoState(record);
             }
@@ -306,7 +317,7 @@ export class OrganizeExecutor {
                 if (signal?.aborted) return;
                 await this.dispatch(record, await this.prepare(change), "apply");
             }
-            record.state = "applied";
+            this.finishApply(record);
             await this.history.save(record);
         });
     }
@@ -321,7 +332,7 @@ export class OrganizeExecutor {
             // A completed prefix can still be undone without claiming this directory.
             delete record.pending;
             (record.keptDirectories ??= []).push(pending.path);
-            if (record.state === "applying" && !record.completed.length) record.state = "applied";
+            if (record.state === "applying" && !record.completed.length) this.finishApply(record);
             else if (record.state === "undoing") record.undone++;
             await this.history.save(record);
         });

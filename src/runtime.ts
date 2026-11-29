@@ -19,8 +19,9 @@ import {
 } from "obsidian";
 import { AIEditorView, AI_VIEW_TYPE, type ChatQuote } from "./ai-editor";
 import { AIChatPreview } from "./ai-chat-preview";
-import { OrganizeExecutor, type OrganizeChange, type OrganizeRecord } from "./ai-organize-executor";
+import { OrganizeExecutor, fileIdentityKey, type OrganizeChange, type OrganizeRecord } from "./ai-organize-executor";
 import { OrganizeChat } from "./ai-organize-chat";
+import { MessageUndoStore } from "./ai-message-undo";
 import { WindowsOrganizeVault } from "./ai-organize-windows";
 import { modelSettings, testModelConnection } from "./ai-model";
 import { getDevicePlatformName, MicrosoftAuth, SmartMDStore } from "./core";
@@ -53,6 +54,8 @@ export class SmartMDRuntime {
     private organizeActive = false;
     private organizeUnexpectedReference?: string;
     private readonly organizeChangedPaths = new Set<string>();
+    aiMessageUndo?: MessageUndoStore;
+    aiMessageVaultKey?: string;
     private organizeExecutor?: OrganizeExecutor;
     private organizeDisk?: WindowsOrganizeVault;
     private organizeChat?: OrganizeChat;
@@ -204,6 +207,20 @@ export class SmartMDRuntime {
         this.store = Store.length >= 2 ? new Store(this.app, this.plugin) : new Store(this.plugin);
         await (this.store as any).load();
         setInterfaceLanguage(this.store.settings.local.interfaceLanguage);
+        const adapter = this.app.vault.adapter as import("obsidian").DataAdapter & { getBasePath?: () => string };
+        let location = Platform.isAndroidApp ? getAndroidVaultRoot(adapter) : adapter.getBasePath?.();
+        if (!location) {
+            try {
+                const resource = new URL(adapter.getResourcePath(""));
+                if (resource.pathname !== "/") location = resource.origin + resource.pathname;
+            } catch { /* A synthetic or unidentified vault cannot safely share undo records. */ }
+        }
+        if (location) {
+            this.aiMessageVaultKey = location;
+            this.aiMessageUndo = new MessageUndoStore(Platform.isWin ? location.toLowerCase() : location);
+        }
+        void this.pruneMessageUndo();
+        this.plugin.registerInterval(window.setInterval(() => void this.pruneMessageUndo(), 5 * 60 * 1000));
         this.updateStatusBarLanguage();
         if (this.supportsOneDrive) await this.prepareDeviceIdentity();
         const Auth: any = MicrosoftAuth;
@@ -253,6 +270,7 @@ export class SmartMDRuntime {
         this.registerMenus();
         this.registerVaultFlows();
         await this.restoreOrganizerHold();
+        void this.pruneMessageUndo();
         this.plugin.registerInterval(window.setInterval(() => void this.releaseCompletedOrganizerHold(), 10000));
         this.registerSchedulers();
         const publishStartup = (this.smartkeepAuth.isSignedIn() ? this.publish.resumeAfterSignIn() : Promise.resolve()).catch(() => {
@@ -514,6 +532,25 @@ export class SmartMDRuntime {
         await (this.store as any).save();
     }
 
+    async messageNoteIdentity(path: string): Promise<string | undefined> {
+        if (!this.organizeDisk) return;
+        const entry = await this.organizeDisk.inspect(path);
+        if (entry?.kind === "file") return fileIdentityKey(entry.identity);
+    }
+
+    private async pruneMessageUndo(): Promise<void> {
+        await this.aiMessageUndo?.prune().catch(() => undefined);
+        if (!this.organizeDisk || this.organizeActive) return;
+        const disk = this.organizeDisk;
+        try {
+            const unlock = await disk.lockHistory();
+            try { await disk.pruneExpiredMessageUndo(); }
+            finally { await unlock(); }
+        } catch {
+            // Another window may own the recovery journal. The next sweep retries.
+        }
+    }
+
     getOrganizeChat(): OrganizeChat | undefined {
         if (!Platform.isDesktopApp || !Platform.isWin) return;
         if (this.organizeChat) return this.organizeChat;
@@ -551,6 +588,7 @@ export class SmartMDRuntime {
         }
         let needsRecovery = true;
         try {
+            await this.pruneMessageUndo();
             const records = await this.organizeDisk.list();
             if (records.some(record => record.state === "applying" || record.state === "undoing")) {
                 this.holdOrganizerWrites();

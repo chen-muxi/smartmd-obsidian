@@ -627,6 +627,32 @@
     background: color-mix(in srgb, var(--interactive-accent) 22%, var(--background-primary));
     border-start-end-radius: var(--radius-s);
 }
+.smartmd-ai-user-message .smartmd-ai-user { cursor: pointer; }
+.smartmd-ai-message-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--size-4-1);
+    padding-inline-end: var(--size-4-1);
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+}
+.smartmd-ai-message-actions button {
+    min-width: 36px;
+    min-height: 32px;
+    padding: var(--size-4-1);
+}
+.is-mobile .smartmd-ai-message-actions button { min-width: 44px; min-height: 44px; }
+.smartmd-ai-message-action-status:empty { display: none; }
+.smartmd-ai-message-action-status { flex-basis: 100%; text-align: end; }
+.smartmd-ai-message-undo-summary {
+    max-height: 50vh;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.smartmd-ai-copy-field { position: fixed; opacity: 0; pointer-events: none; }
 .smartmd-ai-assistant {
     margin-inline-end: auto;
     background: var(--background-secondary);

@@ -483,6 +483,14 @@ export class WindowsOrganizeVault implements OrganizeVault, OrganizeHistory {
         return total;
     }
 
+    async pruneExpiredMessageUndo(now = Date.now()): Promise<void> {
+        if (!this.historyLock || this.historyLock.exitCode !== null) throw new Error("此知识库的整理记录正在使用。");
+        const records = await this.list();
+        const expired = records.filter(item => item.messageId && item.expiresAt !== undefined && item.expiresAt <= now &&
+            !item.pending && !item.requiresReferenceReview);
+        if (expired.length || this.fs.existsSync(this.recovery)) await this.removeRecords(expired);
+    }
+
     async deleteFinishedRecord(record: OrganizeRecord): Promise<void> {
         if (!this.historyLock || this.historyLock.exitCode !== null) throw new Error("此知识库的整理记录正在使用。");
         const records = await this.list();
@@ -492,26 +500,29 @@ export class WindowsOrganizeVault implements OrganizeVault, OrganizeHistory {
             !sameOrganizeRecord(current, record)) {
             throw new Error("整理记录已变化或仍需恢复。");
         }
+        await this.removeRecords([current]);
+    }
+
+    private async removeRecords(records: OrganizeRecord[]): Promise<void> {
+        const names = new Set(records.map(record => record.id + (this.journalPositions.has(record) ? ".journal" : ".json")));
         const root = await this.historyRoot();
         const retained = new Set<string>();
-        const removed = new Set<string>();
         for (const entry of await this.fs.promises.readdir(root, { withFileTypes: true })) {
             const isJournal = journalName.test(entry.name);
             if (!entry.isFile() || (!isJournal && !recordName.test(entry.name))) continue;
-            const output = entry.name === current.id + (isJournal ? ".journal" : ".json") ? removed : retained;
+            if (names.has(entry.name)) continue;
             const contents = await this.fs.promises.readFile(this.path.join(root, entry.name), "utf8");
             for (const line of isJournal ? contents.slice(0, contents.lastIndexOf("\n")).split("\n") : [contents]) {
                 JSON.parse(line, (key, value: unknown) => {
-                    if (snapshotKeys.has(key) && typeof value === "string" && snapshotName.test(value)) output.add(value);
+                    if (snapshotKeys.has(key) && typeof value === "string" && snapshotName.test(value)) retained.add(value);
                     return value;
                 });
             }
         }
-        const filename = current.id + (this.journalPositions.has(current) ? ".journal" : ".json");
-        await this.fs.promises.unlink(this.path.join(root, filename));
+        for (const filename of names) await this.fs.promises.unlink(this.path.join(root, filename));
         const snapshots = await this.snapshotRoot(root);
         for (const entry of await this.fs.promises.readdir(snapshots, { withFileTypes: true })) {
-            if (entry.isFile() && removed.has(entry.name) && !retained.has(entry.name)) {
+            if (entry.isFile() && snapshotName.test(entry.name) && !retained.has(entry.name)) {
                 await this.fs.promises.unlink(this.path.join(snapshots, entry.name));
             }
         }

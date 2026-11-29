@@ -12,7 +12,7 @@ import type { SmartMDRuntime } from "./runtime";
 type Reversal = Awaited<ReturnType<OrganizeExecutor["previewUndo"]>>;
 type Proposal = {
     kind: "apply"; planner: OrganizePlanner; actions: OrganizeProposal[];
-    changes: OrganizeChange[]; instruction: string; scope: string; exclusions: string[]; skipped: Set<string>;
+    changes: OrganizeChange[]; instruction: string; messageId?: string; scope: string; exclusions: string[]; skipped: Set<string>;
 };
 export type OrganizeIntent = { scope?: string; intent?: "undo" | "history" | "adjust" };
 type ReversalPlan = {
@@ -20,7 +20,7 @@ type ReversalPlan = {
     alternate: Map<string, string>; resolutions: Map<string, OrganizeEditResolution>;
 };
 type Rewind = { kind: "rewind"; records: OrganizeRecord[]; reviews: Reversal[] };
-type Pending = Proposal | ReversalPlan | Rewind | { kind: "scope"; instruction: string }
+type Pending = Proposal | ReversalPlan | Rewind | { kind: "scope"; instruction: string; messageId?: string }
     | { kind: "resume" | "delete"; record: OrganizeRecord };
 type Thread = { pending?: Pending; recent?: string; page?: number; ready?: boolean };
 
@@ -77,7 +77,7 @@ export class OrganizeChat {
             /(?:先别|不要)(?:移动|改名|改动|动)/.test(command));
     }
 
-    async respond(session: string, input: string, signal: AbortSignal, routed?: OrganizeIntent): Promise<string> {
+    async respond(session: string, input: string, signal: AbortSignal, routed?: OrganizeIntent, messageId?: string): Promise<string> {
         let thread = this.threads.get(session);
         if (!thread) this.threads.set(session, thread = {});
         const pending = thread.pending;
@@ -158,6 +158,7 @@ export class OrganizeChat {
             const query = command.startsWith("撤回到 ") ? command.slice(4).trim() : command.startsWith("继续撤回") ? "" :
                 /^撤回\s+(.+)$/.exec(command)?.[1] || "";
             const record = await this.record(query, thread.recent, true);
+            if (record.messageId) return localize("点你发出的消息，再点撤销按钮。");
             return this.undoPreview(thread, record);
         }
         if (/^(?:继续应用(?:剩余改动)?|核对(?:上次)?中断|保留待核对目录)/.test(command)) {
@@ -188,10 +189,11 @@ export class OrganizeChat {
                 ? pending.instruction + "\n" + localize("整理范围：{0}", input) : input;
         const scopeReply = pending?.kind === "scope" && !routed;
         const scope = scopeReply ? entireVaultReply.test(command) ? "" : this.exactFolder(command) : undefined;
+        const origin = scope !== undefined && pending?.kind === "scope" ? pending.messageId : messageId;
         if (scope === undefined) {
             const suggested = this.sourceFolder(input, routed?.scope) ??
                 (continuing && pending?.kind === "apply" && pending.scope && !excludesFolder(input, pending.scope) ? pending.scope : undefined);
-            thread.pending = { kind: "scope", instruction };
+            thread.pending = { kind: "scope", instruction, messageId: origin };
             const disclosure = localize("SmartMD 会把选定范围内的笔记片段及相关文件名发给你配置的模型。");
             return suggested
                 ? localize("请回复要整理的文件夹路径，比如「{0}」。", suggested) + " " + disclosure
@@ -205,7 +207,7 @@ export class OrganizeChat {
         if (signal.aborted) return localize("已取消预览，文件没有变化。");
         const changes = await planner.compile(actions, exclusions);
         if (signal.aborted) return localize("已取消预览，文件没有变化。");
-        const proposal: Proposal = { kind: "apply", planner, actions, changes, instruction, scope, exclusions, skipped: new Set() };
+        const proposal: Proposal = { kind: "apply", planner, actions, changes, instruction, messageId: origin, scope, exclusions, skipped: new Set() };
         thread.pending = proposal;
         thread.page = 0;
         return this.show(proposal, thread);
@@ -324,12 +326,12 @@ export class OrganizeChat {
                 draft.changes = fresh;
                 throw new Error(localize("整理预览已变化，请重新核对。") + "\n" + this.show(draft, thread));
             }
-            return this.executor.apply(draft.instruction, fresh, signal);
+            return this.executor.apply(draft.instruction, fresh, signal, undefined, draft.messageId);
         });
         thread.pending = undefined;
         thread.recent = record.id;
         return record.state === "applied" ? localize("已应用 {0} 项改动。", record.completed.length) + " " +
-            localize("需要恢复时，可以说「撤回上次整理」。") : localize("整理已暂停，可在历史中撤回已执行的改动。");
+            localize("点你发出的消息，再点撤销按钮。") : localize("整理已暂停，可在历史中撤回已执行的改动。");
     }
 
     private async history(): Promise<string> {
@@ -382,9 +384,36 @@ export class OrganizeChat {
             this.show(draft, thread);
     }
 
-    private async undo(thread: Thread, draft: ReversalPlan, signal: AbortSignal): Promise<string> {
+    async messageUndoRecord(messageId: string): Promise<OrganizeRecord | undefined> {
+        return (await this.disk.list()).find(record => record.messageId === messageId &&
+            (record.expiresAt ?? Infinity) > Date.now() && record.completed.length > 0 &&
+            (record.state === "applied" || record.state === "partiallyUndone" ||
+                (record.state === "applying" || record.state === "undoing") && !record.pending && !record.requiresReferenceReview));
+    }
+
+    async previewMessageUndo(messageId: string): Promise<{ draft: ReversalPlan; lines: string[] } | undefined> {
+        const record = await this.messageUndoRecord(messageId);
+        if (!record) return;
+        const thread: Thread = {};
+        await this.undoPreview(thread, record);
+        const draft = thread.pending as ReversalPlan;
+        if (draft.reversal.conflicts.length) {
+            const paths = draft.reversal.conflicts.join("、");
+            throw new Error(localize("这些文件后来又有改动，已保留当前内容：{0}", paths));
+        }
+        return { draft, lines: [record.label, ...draft.reversal.steps.map(step => this.describe(step))] };
+    }
+
+    async undoMessage(plan: { draft: ReversalPlan }): Promise<string> {
+        const { draft } = plan;
+        const current = await this.messageUndoRecord(draft.record.messageId!);
+        if (!sameOrganizeRecord(current, draft.record)) throw new Error(localize("整理记录已变化，请重新预览。"));
+        return this.undo({}, draft, new AbortController().signal, true);
+    }
+
+    private async undo(thread: Thread, draft: ReversalPlan, signal: AbortSignal, specificMessage = false): Promise<string> {
         const { record, reversal, partial, alternate, resolutions } = draft;
-        if ((await this.related(record)).some(item => item.state !== "partiallyUndone")) {
+        if (!specificMessage && (await this.related(record)).some(item => item.state !== "partiallyUndone")) {
             return localize("请先撤回相关的后续整理，或回复「一起撤回」。");
         }
         if (reversal.conflicts.length && (!partial || !reversal.steps.length)) return this.show(draft, thread);

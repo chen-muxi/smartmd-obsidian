@@ -4,6 +4,9 @@ import {
     MarkdownView,
     Modal,
     Notice,
+    normalizePath,
+    Platform,
+    setIcon,
     TFile,
     WorkspaceLeaf,
 } from "obsidian";
@@ -13,11 +16,12 @@ import { AIChatPreview } from "./ai-chat-preview";
 import { paragraphSelection, trackedOldIn, type TextRange } from "./ai-chat-tracking";
 import { modelSettings, requestConversation, webSources, type ModelMessage, type WebSource } from "./ai-model";
 import { applyReviewChanges, documentReviewChanges, reverseReviewChanges, type ReviewChange } from "./ai-review-blocks";
+import { undoLifetime, undoNoteText, type NoteUndo } from "./ai-message-undo";
 import type { OrganizeChat, OrganizeIntent } from "./ai-organize-chat";
 
 export const AI_VIEW_TYPE = "obsidian-suite-ai-editor";
 
-type ChatMessage = { role: "user" | "assistant"; content: string; quote?: { filePath: string }; sources?: WebSource[] };
+type ChatMessage = { id?: string; sentAt?: number; role: "user" | "assistant"; content: string; quote?: { filePath: string }; sources?: WebSource[] };
 type SavedDraft = {
     filePath: string;
     base: string;
@@ -26,6 +30,7 @@ type SavedDraft = {
     kind: "document" | "selection" | "cleanup";
     replacement: string;
     history: ModelMessage[];
+    messageId?: string;
 };
 type ChatSession = {
     id: string;
@@ -53,22 +58,14 @@ type ConversationChange = DocumentTarget & TextRange & {
     scope?: ChatQuote["scope"];
     changes: ReviewChange[];
     diskBase: string;
+    messageId?: string;
 };
-type UndoRecord = {
-    sessionId: string;
-    file: TFile;
-    filePath: string;
-    before: string;
-    after: string;
-    pendingBefore: boolean;
-    publishRevision?: symbol;
-    reverse: ReviewChange[];
-};
-
 export class AIEditorView extends ItemView {
     private suggestion: ConversationChange | null = null;
     private shownReview: ConversationChange | null = null;
-    private undoRecord: UndoRecord | null = null;
+    private expandedMessage?: ChatMessage;
+    private actionMenu?: HTMLElement;
+    private undoApproval = new Map<string, { revision: symbol; path: string }>();
     private busy = false;
     private searchNext = false;
     private committing = false;
@@ -111,9 +108,24 @@ export class AIEditorView extends ItemView {
         this.closed = false;
         const adapter = this.app.vault.adapter as typeof this.app.vault.adapter & { getBasePath?: () => string };
         const location = adapter.getBasePath?.() || this.app.vault.getName();
-        this.historyKey = "smartmd-ai-history:" + location;
+        const legacyKey = "smartmd-ai-history:" + location;
+        this.historyKey = "smartmd-ai-history:" + (this.runtime?.aiMessageVaultKey || location);
         try {
-            const saved = JSON.parse(window.localStorage.getItem(this.historyKey) || "null");
+            const storage = window.localStorage;
+            let history = storage.getItem(this.historyKey);
+            if (!history && this.historyKey !== legacyKey) {
+                const ownerKey = legacyKey + ":owner";
+                const owner = storage.getItem(ownerKey);
+                if (!owner || owner === this.historyKey) {
+                    const legacy = storage.getItem(legacyKey);
+                    if (legacy) {
+                        storage.setItem(ownerKey, this.historyKey);
+                        storage.setItem(this.historyKey, legacy);
+                        history = legacy;
+                    }
+                }
+            }
+            const saved = JSON.parse(history || "null");
             if (Array.isArray(saved?.sessions)) {
                 this.sessions = saved.sessions.filter((entry: ChatSession) => typeof entry?.id === "string" && Array.isArray(entry.messages))
                     .map((entry: ChatSession) => ({
@@ -174,8 +186,8 @@ export class AIEditorView extends ItemView {
                     id: session.id,
                     context: session.context,
                     draft: session.draft,
-                    messages: session.messages.map(({ role, content, quote, sources }) => ({
-                        role, content, quote: quote && { filePath: quote.filePath }, sources,
+                    messages: session.messages.map(({ role, content, quote, sources, id, sentAt }) => ({
+                        role, content, quote: quote && { filePath: quote.filePath }, sources, id, sentAt,
                     })),
                 })),
             }));
@@ -200,9 +212,14 @@ export class AIEditorView extends ItemView {
         return false;
     }
 
-    private addMessage(message: ChatMessage): void {
+    private addMessage(message: ChatMessage): ChatMessage {
+        if (message.role === "user") {
+            message.id = crypto.randomUUID();
+            message.sentAt = Date.now();
+        }
         this.messages.push(message);
         this.saveHistory();
+        return message;
     }
 
     private createSession(): void {
@@ -221,6 +238,7 @@ export class AIEditorView extends ItemView {
         if (this.currentSession()) {
             this.sessionDrafts.set(this.sessionId, { quote: this.quote, thread: this.modelThread, input: this.chatInput });
         }
+        this.closeMessageActions();
         this.sessionGeneration++;
         this.preview?.clear();
         this.sessionId = session.id;
@@ -264,7 +282,6 @@ export class AIEditorView extends ItemView {
             this.sessions = remaining;
             this.sessionDrafts.delete(session.id);
             this.runtime?.getOrganizeChat()?.forget(session.id);
-            if (this.undoRecord?.sessionId === session.id) this.undoRecord = null;
             modal.close();
             if (next) {
                 this.selectSession(next, false);
@@ -339,6 +356,7 @@ export class AIEditorView extends ItemView {
             }
             this.quote = quote;
             this.suggestion = change;
+            change.messageId = saved.messageId;
             this.modelThread = { quote, file, messages: saved.history.slice() };
         } catch (error) {
             if (stillCurrent()) new Notice(error instanceof Error ? error.message : localize("无法恢复草稿，请重试。"));
@@ -407,13 +425,16 @@ export class AIEditorView extends ItemView {
             text: localize("在笔记编辑区右键，选择编辑选中文字或整篇文档。"),
             cls: "smartmd-ai-chat-hint"
         });
+        this.actionMenu = undefined;
         for (const message of this.messages) {
-            const bubble = transcript.createDiv({ cls: ["smartmd-ai-bubble", "smartmd-ai-" + message.role] });
+            const row = message.role === "user" ? transcript.createDiv({ cls: "smartmd-ai-user-message" }) : transcript;
+            const bubble = row.createDiv({ cls: ["smartmd-ai-bubble", "smartmd-ai-" + message.role] });
             bubble.createDiv({ cls: "smartmd-ai-sender", text: message.role === "user" ? localize("你") : "AI" });
             if (message.quote) {
                 bubble.createEl("small", { cls: "smartmd-ai-sent-quote", text: localizeMessage(message.quote.filePath) });
             }
             bubble.createDiv({ text: localizeMessage(message.content), cls: "smartmd-ai-message-text" });
+            if (message.role === "user") this.bindMessageActions(row, bubble, message);
             const sources = webSources(message.sources);
             if (message.sources) {
                 const list = bubble.createDiv({ cls: "smartmd-ai-web-sources" });
@@ -514,16 +535,20 @@ export class AIEditorView extends ItemView {
         if (!input || this.busy || this.committing || this.restoring) return;
         const command = input.replace(/[。！!]+$/, "");
         const availableOrganizer: OrganizeChat | undefined = this.runtime?.getOrganizeChat();
+        if (/^(?:撤销|撤销本次 AI 修改|undo)$/i.test(command)) {
+            this.addMessage({ role: "user", content: input });
+            this.chatInput = "";
+            this.addMessage({ role: "assistant", content: localize("点你发出的消息，再点撤销按钮。") });
+            this.render();
+            return;
+        }
         const session = this.currentSession();
-        const undoCommand = /^(?:撤销|撤销本次 AI 修改|undo)$/i.test(command);
-        if (((this.suggestion || session?.draft) && /^(?:应用|应用到笔记|应用全部|确认应用|取消|取消修改|取消本轮)$/.test(command))
-            || (this.undoRecord?.sessionId === this.sessionId && undoCommand)) {
+        if ((this.suggestion || session?.draft) && /^(?:应用|应用到笔记|应用全部|确认应用|取消|取消修改|取消本轮)$/.test(command)) {
             availableOrganizer?.suspendAcknowledgment(this.sessionId);
             this.addMessage({ role: "user", content: input });
             this.chatInput = "";
             this.searchNext = false;
-            if (undoCommand) await this.undo();
-            else if (command.startsWith("取消")) this.cancelReview();
+            if (command.startsWith("取消")) this.cancelReview();
             else if (this.suggestion) await this.accept();
             else {
                 await this.restoreDraft();
@@ -535,9 +560,9 @@ export class AIEditorView extends ItemView {
         const quote = this.quote;
         const organizer = !quote && !this.searchNext ? availableOrganizer : undefined;
         if (organizer?.handles(this.sessionId, input)) {
-            this.addMessage({ role: "user", content: input });
+            const message = this.addMessage({ role: "user", content: input });
             this.chatInput = "";
-            await this.runOrganizer(organizer, input);
+            await this.runOrganizer(organizer, input, message.id!);
             return;
         }
         availableOrganizer?.suspendAcknowledgment(this.sessionId);
@@ -559,7 +584,7 @@ export class AIEditorView extends ItemView {
         const history = thread.messages.slice(-8);
         const search = this.searchNext;
         this.searchNext = false;
-        this.addMessage({ role: "user", content: input, quote: quote ? { filePath: quote.filePath } : undefined });
+        const message = this.addMessage({ role: "user", content: input, quote: quote ? { filePath: quote.filePath } : undefined });
         this.chatInput = "";
         this.busy = true;
         this.activeRequestContext = requestContext;
@@ -583,7 +608,7 @@ export class AIEditorView extends ItemView {
             thread.messages.push({ role: "user", content: input });
             if (reply.action === "organize") {
                 if (!organizer || quote) throw new Error("这次无法预览跨笔记整理。");
-                await this.runOrganizer(organizer, input, { scope: reply.scope, intent: reply.intent });
+                await this.runOrganizer(organizer, input, message.id!, { scope: reply.scope, intent: reply.intent });
                 return;
             }
             if (reply.action === "say") {
@@ -621,10 +646,11 @@ export class AIEditorView extends ItemView {
                 this.addMessage({ role: "assistant", content: localize("这次建议与原文相同。"), sources: search ? reply.sources : undefined });
                 return;
             }
+            change.messageId = message.id;
             this.suggestion = change;
             if (session) {
                 session.draft = { filePath: change.filePath, base, from: change.from, to: change.to,
-                    kind: change.scope ?? "cleanup", replacement: change.replacement, history: thread.messages.slice(-8) };
+                    kind: change.scope ?? "cleanup", replacement: change.replacement, history: thread.messages.slice(-8), messageId: message.id };
                 if (!this.saveHistory()) new Notice(localize("本机存储写入失败，此草稿可能无法在重启后恢复。"), 7000);
             }
             const shown = this.showReview(change);
@@ -642,7 +668,7 @@ export class AIEditorView extends ItemView {
         }
     }
 
-    private async runOrganizer(organizer: OrganizeChat, input: string, routed?: OrganizeIntent): Promise<void> {
+    private async runOrganizer(organizer: OrganizeChat, input: string, messageId: string, routed?: OrganizeIntent): Promise<void> {
         const session = this.sessionId;
         const generation = this.sessionGeneration;
         const request = new AbortController();
@@ -650,7 +676,7 @@ export class AIEditorView extends ItemView {
         this.busy = true;
         this.render();
         try {
-            const reply = await organizer.respond(session, input, request.signal, routed);
+            const reply = await organizer.respond(session, input, request.signal, routed, messageId);
             if (generation === this.sessionGeneration && !this.closed) this.addMessage({ role: "assistant", content: reply });
             else organizer.suspendAcknowledgment(session);
         } catch (error) {
@@ -816,11 +842,22 @@ export class AIEditorView extends ItemView {
         }
         const { view, file, filePath, note: before } = conversation;
         const editor = view.editor;
+        const id = conversation.messageId ?? this.messages.slice().reverse().find(message => message.role === "user")?.id;
+        const recovery = this.runtime?.aiMessageUndo;
+        if (!id || !this.messages.some(message => message.role === "user" && message.id === id) || !recovery || !this.saveHistory()) {
+            new Notice(localize("无法保存撤销备份，笔记没有改动。"));
+            return;
+        }
+        const backup: NoteUndo = {
+            id, path: filePath, before, after: applyReviewChanges(before, conversation.changes),
+            reverse: reverseReviewChanges(before, conversation.changes), expires: Date.now() + undoLifetime,
+        };
         const publish = this.runtime?.publish;
         const pendingBefore = publish?.isAiPending?.(filePath) === true;
         this.committing = true;
         this.render();
         try {
+            await recovery.save(backup);
             // Freeze publication in memory and on disk before the editor changes.
             const approval = publish?.markAiPending?.(filePath);
             await approval?.persisted;
@@ -828,6 +865,7 @@ export class AIEditorView extends ItemView {
             const diskNow = await this.app.vault.read(file);
             if (this.suggestion !== conversation || !this.documentMatches(conversation)
                 || (diskNow !== conversation.diskBase && diskNow !== before)) {
+                await recovery.remove(id);
                 if (!pendingBefore && approval) await publish.clearAiPending(filePath, approval.revision);
                 if (this.suggestion === conversation) this.invalidate();
                 return;
@@ -836,24 +874,30 @@ export class AIEditorView extends ItemView {
             this.quote = null;
             this.preview?.clear();
             if (!this.preview?.replaceChanges(editor, before, conversation.changes)) {
+                await recovery.remove(id);
                 if (!pendingBefore && approval && editor.getValue() === before) await publish.clearAiPending(filePath, approval.revision);
                 new Notice(localize("编辑器未能按预览应用修改，请重新打开笔记后重试。"), 7000);
                 return;
             }
-            this.undoRecord = {
-                sessionId: this.sessionId, file, filePath, before, after: applyReviewChanges(before, conversation.changes), pendingBefore,
-                publishRevision: approval?.revision, reverse: reverseReviewChanges(before, conversation.changes),
-            };
+            if (!pendingBefore && approval) this.undoApproval.set(id, { revision: approval.revision, path: filePath });
             try {
                 await view.save();
                 const stored = await this.app.vault.read(file);
-                if (this.app.vault.getAbstractFileByPath(filePath) !== file || stored !== this.undoRecord.after) {
+                if (this.app.vault.getAbstractFileByPath(filePath) !== file || stored !== backup.after) {
                     throw new Error("Saved file does not match the applied change");
                 }
+                backup.expires = Date.now() + undoLifetime;
+                backup.identity = await this.runtime?.messageNoteIdentity?.(filePath);
+                if (!backup.identity) {
+                    const stat = await this.app.vault.adapter.stat(filePath);
+                    backup.creation = stat?.ctime && stat.ctime !== stat.mtime ? stat.ctime : undefined;
+                }
+                backup.applied = true;
+                await recovery.save(backup);
                 this.forgetDraft();
                 new Notice(localize("已应用并保存修改"));
                 this.addMessage({ role: "assistant", content: conversation.kind === "edit"
-                    ? localize("已应用并保存修改。可以在这里说「撤销」。") : localize("已删除选定的划线旧文，保留了新文。") });
+                    ? localize("已应用并保存修改。点你发出的消息可撤销。") : localize("已删除选定的划线旧文，保留了新文。") });
             } catch {
                 new Notice(localize("修改已应用到编辑器，尚未确认保存，请检查当前笔记"), 7000);
                 this.addMessage({ role: "assistant", content: localize("改动已应用到编辑器，保存尚未确认。") });
@@ -882,45 +926,163 @@ export class AIEditorView extends ItemView {
             || this.suggestion && !this.documentMatches(this.suggestion)) return void this.invalidate();
     }
 
-    private async undo(): Promise<void> {
-        if (this.committing || this.busy) return;
-        const record = this.undoRecord;
-        const view = this.activeEditor();
-        if (!record || record.sessionId !== this.sessionId || view?.file !== record.file || view.file.path !== record.filePath
-            || this.app.vault.getAbstractFileByPath(record.filePath) !== record.file || view.editor.getValue() !== record.after
-            || view.getMode() !== "source") {
-            return void new Notice(localize("文档之后又发生了变化，无法安全撤销本次 AI 修改"));
+    private bindMessageActions(row: HTMLElement, bubble: HTMLElement, message: ChatMessage): void {
+        bubble.tabIndex = 0;
+        bubble.setAttribute("role", "button");
+        bubble.setAttribute("aria-expanded", "false");
+        const toggle = () => {
+            const active = this.expandedMessage === message;
+            this.closeMessageActions();
+            if (!active) this.showMessageActions(row, bubble, message);
+        };
+        bubble.onclick = toggle;
+        bubble.onkeydown = event => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            toggle();
+        };
+        if (this.expandedMessage === message) this.showMessageActions(row, bubble, message);
+    }
+
+    private closeMessageActions(): void {
+        const bubble = this.actionMenu?.previousElementSibling;
+        bubble?.setAttribute("aria-expanded", "false");
+        this.actionMenu?.remove();
+        this.actionMenu = undefined;
+        this.expandedMessage = undefined;
+    }
+
+    private showMessageActions(row: HTMLElement, bubble: HTMLElement, message: ChatMessage): void {
+        this.expandedMessage = message;
+        bubble.setAttribute("aria-expanded", "true");
+        const actions = row.createDiv({ cls: "smartmd-ai-message-actions" });
+        this.actionMenu = actions;
+        const sent = message.sentAt && new Date(message.sentAt);
+        if (sent && Number.isFinite(sent.getTime())) {
+            actions.createEl("time", { text: sent.toLocaleString(), attr: { datetime: sent.toISOString() } });
+        } else actions.createSpan({ text: localize("发送时间不可用") });
+        const button = (label: string, icon: string) => {
+            const control = actions.createEl("button", { attr: { type: "button", title: label, "aria-label": label } });
+            setIcon(control, icon);
+            return control;
+        };
+        const copy = button(localize("复制消息"), "copy");
+        copy.onclick = () => void this.copyMessage(message.content);
+        const undo = button(localize("撤销此消息的改动"), "undo-2");
+        undo.disabled = true;
+        const status = actions.createSpan({ cls: "smartmd-ai-message-action-status" });
+        void this.messageUndoAvailable(message).then(available => {
+            if (!actions.isConnected) return;
+            undo.disabled = !available || this.busy || this.committing || this.restoring;
+            if (!available) status.setText(localize("没有可撤销的改动，或备份已过期。"));
+        }).catch(() => status.setText(localize("暂时无法读取撤销备份。")));
+        undo.onclick = () => void this.previewMessageUndo(message);
+    }
+
+    private async copyMessage(text: string): Promise<void> {
+        if (Platform.isDesktopApp) {
+            try {
+                (require("electron") as { clipboard: { writeText(value: string): void } }).clipboard.writeText(text);
+                new Notice(localize("已复制消息。"));
+                return;
+            } catch { /* The clipboard may only be exposed through the browser API. */ }
         }
-        this.committing = true;
-        this.suggestion = null;
-        this.quote = null;
-        this.preview?.clear();
-        this.render();
-        let restored = false;
         try {
-            const saved = await this.app.vault.read(record.file);
-            if (saved !== record.after || this.activeEditor() !== view || view.file !== record.file
-                || this.app.vault.getAbstractFileByPath(record.filePath) !== record.file
-                || view.getMode() !== "source" || view.editor.getValue() !== record.after) {
-                new Notice(localize("文档之后又发生了变化，无法安全撤销本次 AI 修改"));
+            await navigator.clipboard.writeText(text);
+        } catch {
+            const field = this.containerEl.createEl("textarea", { cls: "smartmd-ai-copy-field" });
+            field.value = text;
+            field.select();
+            field.setSelectionRange(0, text.length);
+            const copied = field.ownerDocument.execCommand("copy");
+            field.remove();
+            if (!copied) return void new Notice(localize("无法复制消息。"));
+        }
+        new Notice(localize("已复制消息。"));
+    }
+
+    private async messageUndoAvailable(message: ChatMessage): Promise<boolean> {
+        if (!message.id) return false;
+        const note: NoteUndo | undefined = await this.runtime?.aiMessageUndo?.get(message.id);
+        return note ? note.applied === true && !note.undone : !!await this.runtime?.getOrganizeChat()?.messageUndoRecord(message.id);
+    }
+
+    private async previewMessageUndo(message: ChatMessage): Promise<void> {
+        if (!message.id || this.committing || this.busy || this.restoring) return;
+        const id = message.id;
+        const store = this.runtime?.aiMessageUndo;
+        try {
+            const record: NoteUndo | undefined = await store?.get(id);
+            if (record?.applied && !record.undone) {
+                const file = this.app.vault.getAbstractFileByPath(normalizePath(record.path));
+                if (!(file instanceof TFile) || file.path !== record.path) throw new Error(localize("原笔记已移动或不存在。"));
+                const sameCreation = async () => record.identity
+                    ? await this.runtime?.messageNoteIdentity?.(record.path) === record.identity
+                    : !record.creation || (await this.app.vault.adapter.stat(record.path))?.ctime === record.creation;
+                if (!await sameCreation()) throw new Error(localize("原笔记已移动或不存在。"));
+                const current = await this.app.vault.read(file);
+                const next = undoNoteText(record, current);
+                if (next === undefined) throw new Error(localize("这段文字后来又被修改，已保留当前内容。"));
+                const changes = documentReviewChanges(current, next);
+                this.confirmMessageUndo([record.path, ...changes.flatMap(change =>
+                    [localize("修改前") + "\n" + current.slice(change.from, change.to), localize("修改后") + "\n" + change.insert])],
+                async () => {
+                    const latest: NoteUndo | undefined = await store.get(id);
+                    if (!latest?.applied || latest.undone) throw new Error(localize("没有可撤销的改动，或备份已过期。"));
+                    if (latest.before !== record.before || latest.after !== record.after) throw new Error(localize("笔记已变化，请重新预览撤销。"));
+                    const hasUnflushedView = () => this.app.workspace.getLeavesOfType("markdown").some(({ view }) =>
+                        view instanceof MarkdownView && view.file === file && view.getMode() === "source" && view.editor.getValue() !== current);
+                    if (file.path !== record.path || this.app.vault.getAbstractFileByPath(record.path) !== file || hasUnflushedView() || !await sameCreation()) {
+                        throw new Error(localize("笔记已变化，请重新预览撤销。"));
+                    }
+                    await store.save({ ...latest, result: next });
+                    if (next !== current) {
+                        await this.app.vault.process(file, actual => {
+                            if (actual !== current || file.path !== record.path || hasUnflushedView()) {
+                                throw new Error(localize("笔记已变化，请重新预览撤销。"));
+                            }
+                            return next;
+                        });
+                    } else if (await this.app.vault.read(file) !== current || hasUnflushedView()) {
+                        throw new Error(localize("笔记已变化，请重新预览撤销。"));
+                    }
+                    await store.save({ ...latest, result: next, undone: true });
+                    const approval = this.undoApproval.get(id);
+                    if (approval && record.before === next) await this.runtime?.publish?.clearAiPending?.(approval.path, approval.revision);
+                    this.undoApproval.delete(id);
+                    return localize("已撤销本次 AI 修改。");
+                });
                 return;
             }
-            if (!this.preview?.replaceChanges(view.editor, record.after, record.reverse)) throw new Error("Could not restore the reviewed edit");
-            this.undoRecord = null;
-            await view.save();
-            const stored = await this.app.vault.read(record.file);
-            restored = this.app.vault.getAbstractFileByPath(record.filePath) === record.file && stored === record.before;
-            if (restored && view.file === record.file && view.editor.getValue() === record.before
-                && !record.pendingBefore && record.publishRevision) {
-                await this.runtime?.publish?.clearAiPending?.(record.filePath, record.publishRevision);
-            }
-        } catch {
-            // Retain publication approval if restoration was not verified on disk.
-        } finally {
-            this.committing = false;
+            const organizer: OrganizeChat | undefined = this.runtime?.getOrganizeChat();
+            const plan = await organizer?.previewMessageUndo(id);
+            if (!plan || !organizer) throw new Error(localize("没有可撤销的改动，或备份已过期。"));
+            this.confirmMessageUndo(plan.lines, () => organizer.undoMessage(plan));
+        } catch (error) {
+            new Notice(error instanceof Error ? localizeMessage(error.message) : localize("暂时无法读取撤销备份。"));
         }
-        if (restored) this.addMessage({ role: "assistant", content: localize("已撤销本次 AI 修改。") });
-        this.render();
-        new Notice(restored ? localize("已撤销本次 AI 修改") : localize("未能确认撤销已保存，请检查当前笔记"), restored ? undefined : 7000);
+    }
+
+    private confirmMessageUndo(lines: string[], undo: () => Promise<string>): void {
+        const modal = new Modal(this.app);
+        modal.setTitle(localize("撤销此消息的改动"));
+        const summary = modal.contentEl.createDiv({ cls: "smartmd-ai-message-undo-summary" });
+        for (const line of lines) summary.createEl("p", { text: line });
+        const buttons = modal.contentEl.createDiv({ cls: "modal-button-container" });
+        buttons.createEl("button", { text: localize("取消") }).onclick = () => modal.close();
+        buttons.createEl("button", { text: localize("确认撤销"), cls: "mod-cta" }).onclick = async () => {
+            if (this.committing || this.busy || this.restoring) return;
+            modal.close();
+            this.committing = true;
+            try {
+                this.addMessage({ role: "assistant", content: await undo() });
+            } catch (error) {
+                new Notice(error instanceof Error ? localizeMessage(error.message) : localize("暂时无法读取撤销备份。"));
+            } finally {
+                this.committing = false;
+                this.render();
+            }
+        };
+        modal.open();
     }
 }
