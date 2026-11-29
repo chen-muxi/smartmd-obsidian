@@ -118,7 +118,7 @@ function rewriteBase(text: string, moves: ReadonlyMap<string, string>): { after:
     if (Array.isArray(expected.views)) expected.views = expected.views.map((view: Record<string, unknown>) =>
         view && typeof view === "object" && "filters" in view ? { ...view, filters: visit(view.filters) } : view);
     let remainder = "";
-    const after = text.split(/(?<=\n)/).map(line => {
+    const after = (text.match(/[^\n]*\n|[^\n]+$/g) ?? []).map(line => {
         const match = /^(\s*(?:[\w.-]+:[ \t]*|-[ \t]+))'([^'\r\n]+)'([ \t]*(?:#.*)?\r?\n?)$/.exec(line);
         const replacement = match && replacements.get(match[2]);
         if (match && replacement) return match[1] + "'" + replacement + "'" + match[3];
