@@ -1246,15 +1246,38 @@ export class ExternalSyncService {
         }
     }
 
+    private organizeHold = false;
+    acquireOrganizerBackground?: () => Promise<(() => Promise<void>) | null>;
+
+    lockOrganizerWrites(): () => void {
+        if (this.syncJobs.size) throw new Error("外部文件夹正在同步，请稍后整理。");
+        this.organizeHold = true;
+        return () => { this.organizeHold = false; };
+    }
+
     async syncBinding(binding: any): Promise<void> {
+        if (this.organizeHold) return;
         const existing = this.syncJobs.get(binding.id);
         if (existing) return await existing;
-        const job = this.performSyncBinding(binding);
+        const job = this.withOrganizerBackground(() => this.performSyncBinding(binding));
         this.syncJobs.set(binding.id, job);
         try {
             await job;
         } finally {
             if (this.syncJobs.get(binding.id) === job) this.syncJobs.delete(binding.id);
+        }
+    }
+
+    private async withOrganizerBackground(operation: () => Promise<void>, reportBlocked = false): Promise<void> {
+        const release = await this.acquireOrganizerBackground?.();
+        if (release === null) {
+            if (reportBlocked) throw new Error(localize("知识库正在整理，完成后可继续。"));
+            return;
+        }
+        try {
+            await operation();
+        } finally {
+            await release?.();
         }
     }
 
@@ -2326,13 +2349,14 @@ export class ExternalSyncService {
     }
 
     async restore(bindingId: string, recoveryId: string): Promise<void> {
+        if (this.organizeHold) throw new Error("请先处理未完成的知识库整理。");
         const binding = this.knownBindings().find((item) =>
             item.id === bindingId || item.bindingId === bindingId);
         const item = binding?.recoveryItems?.find((entry: any) => entry.id === recoveryId);
         if (!binding || !item) return;
         if (this.syncJobs.has(binding.id) || this.running.has(binding.id)) throw new Error("同步正在运行，请稍后恢复");
         this.pinnedRecoveries.add(item);
-        const job = this.performRestore(binding, item);
+        const job = this.withOrganizerBackground(() => this.performRestore(binding, item), true);
         this.syncJobs.set(binding.id, job);
         try { await job; } finally {
             this.pinnedRecoveries.delete(item);
@@ -2435,6 +2459,17 @@ export class ExternalSyncService {
     }
 
     async exportRecoveryToNewNote(bindingId: string, recoveryId: string): Promise<string> {
+        if (this.organizeHold) throw new Error(localize("知识库正在整理，完成后可继续。"));
+        const release = await this.acquireOrganizerBackground?.();
+        if (release === null) throw new Error(localize("知识库正在整理，完成后可继续。"));
+        try {
+            return await this.performExportRecovery(bindingId, recoveryId);
+        } finally {
+            await release?.();
+        }
+    }
+
+    private async performExportRecovery(bindingId: string, recoveryId: string): Promise<string> {
         const binding = this.knownBindings().find((b: any) => b.id === bindingId || b.bindingId === bindingId);
         const item = binding?.recoveryItems?.find((r: any) => r.id === recoveryId);
         if (!item) throw new Error("恢复记录不存在");

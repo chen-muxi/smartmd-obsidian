@@ -521,6 +521,8 @@ export class OneDriveSyncService {
     private firstConnectionProgress = "";
     private syncProgress = "";
     private shortcutSyncNotice: Notice | null = null;
+    private organizeHold = false;
+    acquireOrganizerBackground?: () => Promise<(() => Promise<void>) | null>;
     private firstConnectionNotice: Notice | null = null;
     private sharedSettingsError = "";
     private readonly firstUploadReadTimeoutMs = 30_000;
@@ -1053,6 +1055,15 @@ export class OneDriveSyncService {
      * CLEANUP_VERIFIED release mechanism. Any failure leaves a HOLD.
      */
     async confirmUnknownUploadSettlement(ticket: object, approved = false): Promise<boolean> {
+        try {
+            return approved ? await this.withReviewedOrganizerBackground(() => this.performUnknownUploadSettlement(ticket, approved))
+                : await this.performUnknownUploadSettlement(ticket, approved);
+        } finally {
+            this.unknownSettlementTickets.delete(ticket);
+        }
+    }
+
+    private async performUnknownUploadSettlement(ticket: object, approved: boolean): Promise<boolean> {
         const issued = ticket && typeof ticket === "object"
             ? this.unknownSettlementTickets.get(ticket) : undefined;
         if (ticket && typeof ticket === "object") this.unknownSettlementTickets.delete(ticket);
@@ -1310,6 +1321,15 @@ export class OneDriveSyncService {
     }
 
     async confirmInterruptedUploadCleanup(ticket: object, approved = false): Promise<boolean> {
+        try {
+            return approved ? await this.withReviewedOrganizerBackground(() => this.performInterruptedUploadCleanup(ticket, approved))
+                : await this.performInterruptedUploadCleanup(ticket, approved);
+        } finally {
+            this.interruptedCleanupTickets.delete(ticket);
+        }
+    }
+
+    private async performInterruptedUploadCleanup(ticket: object, approved: boolean): Promise<boolean> {
         const issued = ticket && typeof ticket === "object"
             ? this.interruptedCleanupTickets.get(ticket) : undefined;
         if (ticket && typeof ticket === "object") this.interruptedCleanupTickets.delete(ticket);
@@ -1431,6 +1451,26 @@ export class OneDriveSyncService {
     async confirmResumedOneDriveReview(
         ticket: object, targetPath: string, approved = false,
     ): Promise<boolean> {
+        try {
+            return approved ? await this.withReviewedOrganizerBackground(() => this.performResumedOneDriveReview(ticket, targetPath, approved))
+                : await this.performResumedOneDriveReview(ticket, targetPath, approved);
+        } finally {
+            this.resumedReviewTickets.delete(ticket);
+        }
+    }
+
+    private async withReviewedOrganizerBackground<T>(operation: () => Promise<T>): Promise<T> {
+        if (this.organizeHold) throw new Error(localize("知识库正在整理，完成后可继续。"));
+        const release = await this.acquireOrganizerBackground?.();
+        if (release === null) throw new Error(localize("知识库正在整理，完成后可继续。"));
+        try {
+            return await operation();
+        } finally {
+            await release?.();
+        }
+    }
+
+    private async performResumedOneDriveReview(ticket: object, targetPath: string, approved: boolean): Promise<boolean> {
         const issued = ticket && typeof ticket === "object"
             ? this.resumedReviewTickets.get(ticket) : undefined;
         // Every click, cancel and failure consumes this ticket. Never persist it.
@@ -2613,6 +2653,17 @@ export class OneDriveSyncService {
         this.shortcutSyncNotice?.setMessage(text);
     }
 
+    lockOrganizerWrites(): () => void {
+        if (this.isBusy() || this.deletionApprovalRunning || this.resumedInFlight ||
+            this.uploadLedgerReconciliationInFlight || this.uploadLedgerSettlementInFlight ||
+            this.unknownSettlementInFlight) throw new Error("OneDrive 正在同步，请稍后整理。");
+        this.organizeHold = true;
+        return () => {
+            this.organizeHold = false;
+            this.scheduleAfterSave();
+        };
+    }
+
     async manualSync(): Promise<boolean> {
         return await this.runUnifiedOperation(() => this.performManualSync());
     }
@@ -3088,6 +3139,7 @@ export class OneDriveSyncService {
     }
 
     private async runUnifiedOperation(primary: () => Promise<boolean>): Promise<boolean> {
+        if (this.organizeHold) return false;
         this.observeSharedStateChange();
         const canStartAutomaticFollowUp = (generation: number): boolean => {
             const s = this.settings();
@@ -3106,6 +3158,9 @@ export class OneDriveSyncService {
         this.activeRoundChangeVersion = this.syncableChangeVersion;
         const sharedAtStart = this.sharedStateFingerprint();
         const job = (async () => {
+            const release = await this.acquireOrganizerBackground?.();
+            if (release === null) return false;
+            try {
             let result = await primary();
             if (this.followUpQueued && canStartAutomaticFollowUp(initialGeneration)) {
                 this.followUpQueued = false;
@@ -3118,6 +3173,9 @@ export class OneDriveSyncService {
             }
             this.observedSharedState = this.sharedStateFingerprint();
             return result;
+            } finally {
+                await release?.();
+            }
         })();
         this.operationJob = job;
         this.notifyStatusChange();
@@ -7352,6 +7410,10 @@ export class OneDriveSyncService {
     }
 
     async exportOneDriveRecoveryToNewNote(recoveryId: string): Promise<string> {
+        return this.withReviewedOrganizerBackground(() => this.performExportOneDriveRecovery(recoveryId));
+    }
+
+    private async performExportOneDriveRecovery(recoveryId: string): Promise<string> {
         const record = this.listOneDriveRecoveries().find((item: any) =>
             item.id === recoveryId);
         if (!record || !String(record.recoveryPath).startsWith(".suite-recovery/onedrive/") ||

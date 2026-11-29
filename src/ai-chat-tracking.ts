@@ -11,6 +11,7 @@ export interface TextRange {
 export type ChatReply =
     | { action: "say"; text: string }
     | { action: "edit"; text: string }
+    | { action: "organize"; scope?: string; intent?: "undo" | "history" | "adjust" }
     | { action: "cleanup"; id: string };
 
 export interface TrackedOld extends TextRange {
@@ -32,6 +33,10 @@ export function parseChatReply(content: string): ChatReply {
             return { action: payload.action, text: text.replace(/\r\n?/g, "\n") };
         }
         if (payload?.action === "cleanup" && typeof payload.id === "string") return { action: "cleanup", id: payload.id };
+        if (payload?.action === "organize") {
+            return { action: "organize", scope: typeof payload.scope === "string" ? payload.scope.trim() : undefined,
+                intent: ["undo", "history", "adjust"].includes(payload.intent) ? payload.intent : undefined };
+        }
     } catch {
         // A response outside the action contract never creates a write.
     }

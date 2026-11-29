@@ -477,6 +477,8 @@ export class PublishService {
     private resuming = false;
     private signingOut = false;
     private disposed = false;
+    private organizeHold = false;
+    acquireOrganizerBackground?: () => Promise<(() => Promise<void>) | null>;
     private pendingAiApprovalPaths = new Map<string, symbol | null>();
     private feedbackSummary = new Map<string, { total: number; open: number }>();
     private feedbackAccount = "";
@@ -642,8 +644,20 @@ export class PublishService {
         return !this.publishWritesPaused() && this.hasRunPermission(space);
     }
 
+    lockOrganizerWrites(): () => void {
+        if (this.creating || this.resuming || this.reconciliationJob || this.updateJobs.size ||
+            this.activePreviews.size || this.spaces().some(space => this.isBusy(space))) {
+            throw new Error("正在处理云端发布，请稍后整理。");
+        }
+        this.organizeHold = true;
+        return () => {
+            this.organizeHold = false;
+            this.checkContinuousSync();
+        };
+    }
+
     private publishWritesPaused(): boolean {
-        return this.disposed || this.signingOut || this.resuming;
+        return this.disposed || this.signingOut || this.resuming || this.organizeHold;
     }
 
     private hasRunPermission(space: PublishedSpace): boolean {
@@ -1118,6 +1132,23 @@ export class PublishService {
         preview: PublishPreview,
         options: { title: string; access: "public" | "password"; password: string },
     ): Promise<void> {
+        await this.withOrganizerBackground(() => this.performCreateSpace(preview, options));
+    }
+
+    private async withOrganizerBackground(operation: () => Promise<void>): Promise<void> {
+        const release = await this.acquireOrganizerBackground?.();
+        if (release === null) throw new Error(localize("知识库正在整理，完成后可继续。"));
+        try {
+            await operation();
+        } finally {
+            await release?.();
+        }
+    }
+
+    private async performCreateSpace(
+        preview: PublishPreview,
+        options: { title: string; access: "public" | "password"; password: string },
+    ): Promise<void> {
         if (this.publishWritesPaused()) throw new Error("发布服务正在初始化或退出，请稍后再试");
         if (this.publishedLink(preview.scope.path)) throw new Error("此范围已属于已有发布空间，请在管理中确认更新，不要重复创建。");
         if (this.hasBlockingFailure()) throw new Error("发布状态尚未恢复，请先重新对账");
@@ -1404,7 +1435,7 @@ export class PublishService {
         if (this.hasBlockingFailure() && !retry) throw new Error("发布状态尚未恢复，请先重新对账");
         if (this.isBusy(space)) throw new Error("发布操作正在进行中，请等待本次结果");
         if (space.operationStatus === "failed" && !retry) throw new Error("上次操作失败，请使用唯一的重试入口");
-        const job = this.performUpdateSpace(spaceId, includeNew, includeDeletes, retry);
+        const job = this.withOrganizerBackground(() => this.performUpdateSpace(spaceId, includeNew, includeDeletes, retry));
         this.updateJobs.set(spaceId, job);
         try {
             await job;

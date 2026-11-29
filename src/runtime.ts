@@ -19,6 +19,9 @@ import {
 } from "obsidian";
 import { AIEditorView, AI_VIEW_TYPE, type ChatQuote } from "./ai-editor";
 import { AIChatPreview } from "./ai-chat-preview";
+import { OrganizeExecutor, type OrganizeChange, type OrganizeRecord } from "./ai-organize-executor";
+import { OrganizeChat } from "./ai-organize-chat";
+import { WindowsOrganizeVault } from "./ai-organize-windows";
 import { modelSettings, testModelConnection } from "./ai-model";
 import { getDevicePlatformName, MicrosoftAuth, SmartMDStore } from "./core";
 import { MicrosoftDeviceCodeModal } from "./microsoft-device-modal";
@@ -47,6 +50,13 @@ export class SmartMDRuntime {
     private readonly commandIds = new Set<string>();
     private readonly ribbonLabels = new Map<HTMLElement, string>();
     private statusBarText = "";
+    private organizeActive = false;
+    private organizeUnexpectedReference?: string;
+    private readonly organizeChangedPaths = new Set<string>();
+    private organizeExecutor?: OrganizeExecutor;
+    private organizeDisk?: WindowsOrganizeVault;
+    private organizeChat?: OrganizeChat;
+    private organizeHolds?: (() => void)[];
 
     settingsTab: SmartMDSettingsTab | null = null;
     private feedbackDots = new Set<HTMLElement>();
@@ -242,6 +252,8 @@ export class SmartMDRuntime {
         this.registerRibbonIcons();
         this.registerMenus();
         this.registerVaultFlows();
+        await this.restoreOrganizerHold();
+        this.plugin.registerInterval(window.setInterval(() => void this.releaseCompletedOrganizerHold(), 10000));
         this.registerSchedulers();
         const publishStartup = (this.smartkeepAuth.isSignedIn() ? this.publish.resumeAfterSignIn() : Promise.resolve()).catch(() => {
             console.warn("[SmartMD] 发布服务启动对账未完成");
@@ -500,6 +512,166 @@ export class SmartMDRuntime {
         await this.publish.pauseLegacySpaces();
         if (this.external) await this.external.markLegacyBindingsPaused();
         await (this.store as any).save();
+    }
+
+    getOrganizeChat(): OrganizeChat | undefined {
+        if (!Platform.isDesktopApp || !Platform.isWin) return;
+        if (this.organizeChat) return this.organizeChat;
+        try {
+            this.organizeDisk ??= new WindowsOrganizeVault(this.app);
+            this.organizeExecutor ??= new OrganizeExecutor(this.organizeDisk, this.organizeDisk, (record, mode) => this.checkOrganizerWrite(record, mode));
+            return this.organizeChat = new OrganizeChat(this.app, this.store, this.organizeDisk, this.organizeExecutor, this);
+        } catch { return undefined; }
+    }
+
+    private holdOrganizerWrites(): void {
+        if (this.organizeHolds) return;
+        const holds: (() => void)[] = [];
+        try {
+            holds.push(this.oneDrive.lockOrganizerWrites());
+            if (this.external) holds.push(this.external.lockOrganizerWrites());
+            holds.push(this.publish.lockOrganizerWrites());
+            this.organizeHolds = holds;
+        } catch (error) {
+            for (const release of holds.reverse()) release();
+            throw error;
+        }
+    }
+
+    private async restoreOrganizerHold(): Promise<void> {
+        if (!Platform.isDesktopApp || !Platform.isWin) return;
+        try {
+            this.organizeDisk = new WindowsOrganizeVault(this.app);
+            const acquire = () => this.organizeDisk!.lockBackgroundWrites();
+            this.oneDrive.acquireOrganizerBackground = acquire;
+            if (this.external) this.external.acquireOrganizerBackground = acquire;
+            this.publish.acquireOrganizerBackground = acquire;
+        } catch {
+            return;
+        }
+        let needsRecovery = true;
+        try {
+            const records = await this.organizeDisk.list();
+            if (records.some(record => record.state === "applying" || record.state === "undoing")) {
+                this.holdOrganizerWrites();
+                this.organizeExecutor ??= new OrganizeExecutor(this.organizeDisk, this.organizeDisk, (record, mode) => this.checkOrganizerWrite(record, mode));
+                const unlock = await this.organizeDisk.lockHistory();
+                try {
+                    for (const record of await this.organizeDisk.list()) {
+                        if (record.state !== "applying" && record.state !== "undoing") continue;
+                        try {
+                            await this.organizeExecutor.settleInterrupted(record);
+                        } catch {
+                            // Ambiguous results still need to be reviewed in the local history.
+                        }
+                    }
+                } finally {
+                    await unlock();
+                }
+            }
+            needsRecovery = (await this.organizeDisk.list()).some(record => record.state === "applying" || record.state === "undoing");
+        } catch {
+            // An unreadable journal cannot establish that it is safe to start sync.
+        }
+        if (needsRecovery) {
+            this.holdOrganizerWrites();
+            new Notice(localize("上次整理还没处理完。请先打开「整理记录」核对。"));
+        } else if (this.organizeHolds) {
+            for (const release of this.organizeHolds.reverse()) release();
+            this.organizeHolds = undefined;
+        }
+    }
+
+    private async releaseCompletedOrganizerHold(): Promise<void> {
+        if (this.organizeActive || !this.organizeHolds || !this.organizeDisk) return;
+        try {
+            const release = await this.organizeDisk.lockBackgroundWrites();
+            if (!release) return;
+            try {
+                if ((await this.organizeDisk.list()).some(item => item.state === "applying" || item.state === "undoing")) return;
+                if (!this.organizeActive && this.organizeHolds) {
+                    for (const unlock of this.organizeHolds.reverse()) unlock();
+                    this.organizeHolds = undefined;
+                }
+            } finally {
+                await release();
+            }
+        } catch (error) {
+            console.debug("[SmartMD] 整理状态检查未完成", error);
+        }
+    }
+
+    async withOrganizeWrite<T>(changes: readonly OrganizeChange[], operation: () => Promise<T>): Promise<T> {
+        if (this.organizeActive) throw new Error(localize("另一项整理或撤回仍在执行。"));
+        const paths = changes.flatMap(change => change.kind === "move" ? [change.from, change.to] : [change.path]);
+        const overlaps = (path: string, root: string) => {
+            const left = path.toLowerCase();
+            const right = root.toLowerCase();
+            return left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
+        };
+        if (this.external?.bindings().some(binding => paths.some(path => overlaps(path, binding.targetPath)))) {
+            throw new Error(localize("整理范围包含外部文件夹同步的文件。"));
+        }
+        if (this.publish.spaces().some(space => paths.some(path => space.scope.type === "vault" || overlaps(path, space.scope.path)))) {
+            throw new Error(localize("整理范围包含已发布的文件。"));
+        }
+        this.holdOrganizerWrites();
+        this.organizeActive = true;
+        try {
+            const unlock = await this.organizeDisk!.lockHistory();
+            const planned = new Set(paths.map(path => path.normalize("NFC").toLowerCase()));
+            const watch = (path: string) => {
+                if (!/\.(md|canvas|base)$/i.test(path) || path.split("/").some(part => part.startsWith("."))) return;
+                if (planned.has(path.normalize("NFC").toLowerCase())) this.organizeChangedPaths.add(path);
+                else this.organizeUnexpectedReference ??= path;
+            };
+            const vault = this.app.vault;
+            const refs = changes.some(change => change.kind === "move") ? [
+                vault.on("create", file => watch(file.path)),
+                vault.on("modify", file => watch(file.path)),
+                vault.on("delete", file => watch(file.path)),
+                vault.on("rename", (file, path) => { watch(path); watch(file.path); }),
+            ] : [];
+            try {
+                return await operation();
+            } finally {
+                for (const ref of refs) vault.offref(ref);
+                this.organizeUnexpectedReference = undefined;
+                this.organizeChangedPaths.clear();
+                await unlock();
+            }
+        } finally {
+            try {
+                const unfinished = (await this.organizeDisk!.list()).some(record => record.state === "applying" || record.state === "undoing");
+                if (!unfinished) {
+                    for (const release of this.organizeHolds!.reverse()) release();
+                    this.organizeHolds = undefined;
+                }
+            } finally {
+                this.organizeActive = false;
+            }
+        }
+    }
+
+    private async checkOrganizerWrite(record: OrganizeRecord, mode: "apply" | "undo"): Promise<void> {
+        if (this.organizeUnexpectedReference) {
+            throw new Error(localize("整理期间此文件已变化，请重新检查引用：{0}", this.organizeUnexpectedReference));
+        }
+        if (!this.organizeChangedPaths.size) return;
+        const finished = (mode === "apply" ? record.completed.map(receipt => receipt.step) : record.undoTargets?.slice(0, record.undone) || []).reverse();
+        const changed = [...this.organizeChangedPaths];
+        this.organizeChangedPaths.clear();
+        const same = (a: string, b: string) => a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase();
+        for (const path of changed) {
+            const last = finished.find(step => step.kind === "move" ? same(step.to, path) || same(step.from, path) :
+                step.kind === "edit" && same(step.path, path));
+            const expected = last?.kind === "edit" ? last.after : last?.kind === "move" && same(last.to, path) ? last.text : undefined;
+            if (expected === undefined) continue;
+            const current = await this.organizeDisk!.inspect(path);
+            if (current?.kind !== "file" || current.text !== expected) {
+                throw new Error(localize("整理期间此文件已变化，请重新检查引用：{0}", path));
+            }
+        }
     }
 
     async openAI(): Promise<void> {

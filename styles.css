@@ -620,6 +620,7 @@
     white-space: pre-wrap;
 }
 .smartmd-ai-bubble { width: fit-content; max-width: 90%; }
+.smartmd-ai-message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .smartmd-ai-user {
     margin-inline-start: auto;
     background: var(--background-secondary);

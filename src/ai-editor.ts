@@ -13,6 +13,7 @@ import { AIChatPreview } from "./ai-chat-preview";
 import { paragraphSelection, trackedOldIn, type TextRange } from "./ai-chat-tracking";
 import { modelSettings, requestConversation, webSources, type ModelMessage, type WebSource } from "./ai-model";
 import { applyReviewChanges, documentReviewChanges, reverseReviewChanges, type ReviewChange } from "./ai-review-blocks";
+import type { OrganizeChat, OrganizeIntent } from "./ai-organize-chat";
 
 export const AI_VIEW_TYPE = "obsidian-suite-ai-editor";
 
@@ -87,6 +88,7 @@ export class AIEditorView extends ItemView {
         thread: AIEditorView["modelThread"]; input: string }>();
     private modelThread: { quote: ChatQuote | null; file: TFile | null; messages: ModelMessage[] } | null = null;
     private chatInput = "";
+    private organizeRequest?: AbortController;
     private quote: ChatQuote | null = null;
 
     constructor(leaf: WorkspaceLeaf, private store: SmartMDStore, private runtime?: any, private preview?: AIChatPreview) {
@@ -151,6 +153,7 @@ export class AIEditorView extends ItemView {
 
     async onClose(): Promise<void> {
         this.closed = true;
+        this.organizeRequest?.abort();
         this.transcriptResize?.disconnect();
         this.transcriptResize = undefined;
         this.displayedTranscript = undefined;
@@ -260,6 +263,7 @@ export class AIEditorView extends ItemView {
             }
             this.sessions = remaining;
             this.sessionDrafts.delete(session.id);
+            this.runtime?.getOrganizeChat()?.forget(session.id);
             if (this.undoRecord?.sessionId === session.id) this.undoRecord = null;
             modal.close();
             if (next) {
@@ -409,7 +413,7 @@ export class AIEditorView extends ItemView {
             if (message.quote) {
                 bubble.createEl("small", { cls: "smartmd-ai-sent-quote", text: localizeMessage(message.quote.filePath) });
             }
-            bubble.createDiv({ text: localizeMessage(message.content) });
+            bubble.createDiv({ text: localizeMessage(message.content), cls: "smartmd-ai-message-text" });
             const sources = webSources(message.sources);
             if (message.sources) {
                 const list = bubble.createDiv({ cls: "smartmd-ai-web-sources" });
@@ -486,7 +490,7 @@ export class AIEditorView extends ItemView {
         search.onchange = () => { this.searchNext = search.checked; };
         searchLabel.createSpan({ text: localize("联网搜索") });
         const send = actions.createEl("button", { text: localize("发送"), cls: "mod-cta" });
-        send.disabled = this.committing || this.busy || this.restoring;
+        send.disabled = this.committing || (this.busy && !this.organizeRequest) || this.restoring;
         send.onclick = () => void this.sendConversation();
         return transcript;
     }
@@ -500,12 +504,21 @@ export class AIEditorView extends ItemView {
 
     private async sendConversation(): Promise<void> {
         const input = this.chatInput.trim();
+        if (this.organizeRequest && /^(?:停止|停止整理|停止撤回|stop)[。！!]?$/i.test(input)) {
+            this.addMessage({ role: "user", content: input });
+            this.chatInput = "";
+            this.organizeRequest.abort();
+            this.render();
+            return;
+        }
         if (!input || this.busy || this.committing || this.restoring) return;
         const command = input.replace(/[。！!]+$/, "");
+        const availableOrganizer: OrganizeChat | undefined = this.runtime?.getOrganizeChat();
         const session = this.currentSession();
         const undoCommand = /^(?:撤销|撤销本次 AI 修改|undo)$/i.test(command);
         if (((this.suggestion || session?.draft) && /^(?:应用|应用到笔记|应用全部|确认应用|取消|取消修改|取消本轮)$/.test(command))
             || (this.undoRecord?.sessionId === this.sessionId && undoCommand)) {
+            availableOrganizer?.suspendAcknowledgment(this.sessionId);
             this.addMessage({ role: "user", content: input });
             this.chatInput = "";
             this.searchNext = false;
@@ -520,6 +533,14 @@ export class AIEditorView extends ItemView {
             return;
         }
         const quote = this.quote;
+        const organizer = !quote && !this.searchNext ? availableOrganizer : undefined;
+        if (organizer?.handles(this.sessionId, input)) {
+            this.addMessage({ role: "user", content: input });
+            this.chatInput = "";
+            await this.runOrganizer(organizer, input);
+            return;
+        }
+        availableOrganizer?.suspendAcknowledgment(this.sessionId);
         const listEdit = quote?.scope === "selection" && Boolean(quote.paragraph.listLines || quote.paragraph.listPrefix);
         if (quote && !this.documentMatches(quote)) return void this.invalidate();
         const view = this.activeEditor();
@@ -554,10 +575,17 @@ export class AIEditorView extends ItemView {
                 scope: quote?.scope === "document" ? "document" : listEdit ? "list" : undefined,
                 proposedDraft: quote ? draft : undefined,
                 trackedOldIds: entries.map(entry => entry.id),
+                canOrganize: organizer ? true : undefined,
+                hasOrganizePreview: organizer?.hasDraft(this.sessionId) || undefined,
             }, search);
             if (target) await this.awaitDiskObservation(target.file);
             if (generation !== this.sessionGeneration) return;
             thread.messages.push({ role: "user", content: input });
+            if (reply.action === "organize") {
+                if (!organizer || quote) throw new Error("这次无法预览跨笔记整理。");
+                await this.runOrganizer(organizer, input, { scope: reply.scope, intent: reply.intent });
+                return;
+            }
             if (reply.action === "say") {
                 thread.messages.push({ role: "assistant", content: reply.text });
                 if (session && !quote && !requestContext?.invalidated) {
@@ -609,6 +637,28 @@ export class AIEditorView extends ItemView {
             }
         } finally {
             if (this.activeRequestContext === requestContext) this.activeRequestContext = null;
+            this.busy = false;
+            this.render();
+        }
+    }
+
+    private async runOrganizer(organizer: OrganizeChat, input: string, routed?: OrganizeIntent): Promise<void> {
+        const session = this.sessionId;
+        const generation = this.sessionGeneration;
+        const request = new AbortController();
+        this.organizeRequest = request;
+        this.busy = true;
+        this.render();
+        try {
+            const reply = await organizer.respond(session, input, request.signal, routed);
+            if (generation === this.sessionGeneration && !this.closed) this.addMessage({ role: "assistant", content: reply });
+            else organizer.suspendAcknowledgment(session);
+        } catch (error) {
+            if (generation === this.sessionGeneration && !this.closed) {
+                this.addMessage({ role: "assistant", content: error instanceof Error ? localizeMessage(error.message) : localize("这次请求无法完成，请重试") });
+            }
+        } finally {
+            if (this.organizeRequest === request) this.organizeRequest = undefined;
             this.busy = false;
             this.render();
         }
