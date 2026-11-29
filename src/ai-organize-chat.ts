@@ -33,7 +33,10 @@ const acknowledge = /^(?:好[的吧]?|行|可以|同意|确认|yes|okay|ok)(?:[�
 const entireVaultReply = /^(?:整个知识库|全库|整个库|整库|全部知识库|(?:the )?entire vault|(?:the )?whole vault)$/i;
 const advisory = /(?:怎么|如何|有什么(?:方法|办法|建议)|会怎么(?:样|做)|what (?:would|are|is)|how (?:would|does|should|can I))/i;
 const exclusionClauses = /(?:不要读取|不读取|不要扫描|不扫描|不要读|别读|不读|排除(?:目录)?|\bexclude\b|\bdo not read\b)\s*(?:[「『"]([^」』"]+)[」』"]|([^，。！？；,\n;]+))/giu;
-const excludesFolder = (input: string, path: string) => [...input.matchAll(exclusionClauses)]
+const indirectExclusions = /(?:不要|别|不必|不需要)(?:从|在)\s*[「『"]?([^」』"，。！？；,\n;]+?)[」』"]?(?:目录|文件夹)?(?:里面|里|中)?\s*(?:读取|扫描|处理|整理)(?=$|[，。！？；,\s]|笔记|文档|内容|文件)/gu;
+const blockedPaths = (input: string) => [...input.matchAll(indirectExclusions)].map(match => match[1].trim());
+const excludesFolder = (input: string, path: string) => blockedPaths(input).some(value => value && (path === value || path.startsWith(value + "/"))) ||
+    [...input.matchAll(exclusionClauses)]
     .some(match => [match[1] || match[2]].flatMap(value => match[1] ? [value] : value.split("、"))
         .map(value => value.trim()).some(value => value && (path === value || path.startsWith(value + "/"))));
 const explicitApply = /^(?:确认应用(?:整理)?|确认执行|应用(?:整理)?|apply(?: changes)?)$/i;
@@ -66,7 +69,7 @@ export class OrganizeChat {
         if (/^(?:测试整理|测试整理模型|test organization|(?:查看|显示)?整理记录|organization history|继续应用(?:剩余改动)?|核对(?:上次)?中断|继续撤回|清理整理记录|保留待核对目录)(?:\s+.*)?$/i.test(command) ||
             asksUndo.test(command) || (organises.test(command) && !advisory.test(command)) ||
             /^(?:确认(?:撤回|应用整理|一起撤回|清理记录)|查看实际改动(?:\s+.*)?)$/.test(command)) return true;
-        if (draft?.kind === "scope" && (entireVaultReply.test(command) || this.sourceFolder(command, command) !== undefined)) return true;
+        if (draft?.kind === "scope" && (entireVaultReply.test(command) || this.exactFolder(command) !== undefined)) return true;
         return !!draft && (explicitApply.test(command) || explicitUndo.test(command) ||
             !!thread?.ready && (apply.test(command) || undoConfirm.test(command)) ||
             /^(?:取消(?:本次)?整理|取消预览|取消|下一页|上一页|查看(?:改动|差异)\s*\d+|保留冲突项|一起撤回|确认清理记录|保留待核对目录)$/i.test(command) ||
@@ -181,14 +184,18 @@ export class OrganizeChat {
         }
         const continuing = routed?.intent === "adjust" && pending?.kind === "apply";
         const instruction = continuing && pending?.kind === "apply" ? pending.instruction + "\n" + input
-            : pending?.kind === "scope" && !routed && !organises.test(command)
+            : pending?.kind === "scope" && !routed && (entireVaultReply.test(command) || this.exactFolder(command) !== undefined)
                 ? pending.instruction + "\n" + localize("整理范围：{0}", input) : input;
-        const scope = pending?.kind === "scope" && entireVaultReply.test(command) ? "" :
-            this.sourceFolder(input, routed?.scope ?? (pending?.kind === "scope" ? command : undefined)) ??
-            (continuing && pending?.kind === "apply" && pending.scope && !excludesFolder(input, pending.scope) ? pending.scope : undefined);
+        const scopeReply = pending?.kind === "scope" && !routed;
+        const scope = scopeReply ? entireVaultReply.test(command) ? "" : this.exactFolder(command) : undefined;
         if (scope === undefined) {
+            const suggested = this.sourceFolder(input, routed?.scope) ??
+                (continuing && pending?.kind === "apply" && pending.scope && !excludesFolder(input, pending.scope) ? pending.scope : undefined);
             thread.pending = { kind: "scope", instruction };
-            return localize("你想整理哪个文件夹？回复文件夹路径即可。要整理整个知识库，请回复「整个知识库」。SmartMD 会把选定范围内的笔记片段及相关文件名发给你配置的模型。");
+            const disclosure = localize("SmartMD 会把选定范围内的笔记片段及相关文件名发给你配置的模型。");
+            return suggested
+                ? localize("请回复要整理的文件夹路径，比如「{0}」。", suggested) + " " + disclosure
+                : localize("你想整理哪个文件夹？回复文件夹路径即可。要整理整个知识库，请回复「整个知识库」。") + " " + disclosure;
         }
         const exclusions = this.readExclusions(instruction);
         const planner = new OrganizePlanner(this.app, this.store, this.disk);
@@ -202,6 +209,13 @@ export class OrganizeChat {
         thread.pending = proposal;
         thread.page = 0;
         return this.show(proposal, thread);
+    }
+
+    private exactFolder(input: string): string | undefined {
+        const path = input.replace(/^[「『"]|[」』"]$/g, "");
+        const folder = this.app.vault.getAbstractFileByPath(path);
+        return folder instanceof TFolder && folder.path !== "/" &&
+            !folder.path.split("/").some(part => part.startsWith(".")) ? folder.path : undefined;
     }
 
     private sourceFolder(input: string, supplied?: string): string | undefined {
@@ -219,6 +233,10 @@ export class OrganizeChat {
     private readExclusions(input: string): string[] {
         const known = new Set(this.app.vault.getAllLoadedFiles().filter(item => item instanceof TFolder).map(item => item.path));
         const results = new Set<string>();
+        for (const path of blockedPaths(input)) {
+            if (!known.has(path)) throw new Error(localize("请用引号标明要排除的目录路径。"));
+            results.add(path);
+        }
         for (const match of input.matchAll(exclusionClauses)) {
             const expression = (match[1] || match[2]).trim();
             if (/^(?:整个知识库|全库|整个库|整库|全部知识库|the entire vault|the whole vault)(?:$|\s|[的、])/i.test(expression)) continue;
