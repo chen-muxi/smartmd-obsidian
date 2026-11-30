@@ -642,7 +642,8 @@ export class PublishService {
     }
 
     canRun(space: PublishedSpace): boolean {
-        return !this.publishWritesPaused() && this.accountSpaces().includes(space) && this.hasRunPermission(space);
+        return this.app.workspace.layoutReady && !this.publishWritesPaused()
+            && this.accountSpaces().includes(space) && this.hasRunPermission(space);
     }
 
     lockOrganizerWrites(): () => void {

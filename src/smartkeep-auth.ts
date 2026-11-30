@@ -103,6 +103,8 @@ export class SmartKeepAuth {
                 throw new Error(json?.message || (response.text && !response.text.startsWith("<") ? response.text : "") || "SmartMD 登录失败");
             }
             const account = json.account || {};
+            // Pause the previous publishing session before making the replacement credential visible.
+            await this.beforeSignOut();
             await this.store.setSecret(SMARTKEEP_SECRET, JSON.stringify({
                 accessToken: json.accessToken,
                 region,
