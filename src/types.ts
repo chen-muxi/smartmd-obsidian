@@ -32,6 +32,7 @@ export interface PublishedDocument {
 export type PublishRegion = "cn" | "me";
 
 export interface PublishedSpace {
+    confirmationVault?: string;
     publishRegion?: PublishRegion;
     id: string;
     code: string;

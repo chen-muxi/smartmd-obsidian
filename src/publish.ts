@@ -464,6 +464,7 @@ class FeedbackModal extends Modal {
 }
 
 export class PublishService {
+    private readonly sessionVaultId = id("publish-vault");
     private updateTimers = new Map<string, number>();
     private deferredUpdates = new Set<PublishedSpace>();
     private activePreviews = new Set<string>();
@@ -641,7 +642,7 @@ export class PublishService {
     }
 
     canRun(space: PublishedSpace): boolean {
-        return !this.publishWritesPaused() && this.hasRunPermission(space);
+        return !this.publishWritesPaused() && this.accountSpaces().includes(space) && this.hasRunPermission(space);
     }
 
     lockOrganizerWrites(): () => void {
@@ -660,11 +661,39 @@ export class PublishService {
         return this.disposed || this.signingOut || this.resuming || this.organizeHold;
     }
 
-    private hasRunPermission(space: PublishedSpace): boolean {
+    private publicationVaultId(): string {
+        const adapter = this.app.vault.adapter as typeof this.app.vault.adapter & { getBasePath?: () => string };
+        try {
+            const base = adapter.getBasePath?.();
+            const root = base && /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(base)
+                ? base : new URL(adapter.getResourcePath("")).pathname;
+            if (!root || root === "/") return this.sessionVaultId;
+            const key = `smartmd:publish-vault:${root}`;
+            const saved = window.localStorage.getItem(key);
+            if (saved) return saved;
+            const created = id("publish-vault");
+            window.localStorage.setItem(key, created);
+            return created;
+        } catch {
+            // A host without durable Vault identity can only retain approval during this session.
+        }
+        return this.sessionVaultId;
+    }
+
+    private publicationRootExists(scope: PublishScope): boolean {
+        if (scope.type === "vault") return true;
+        const root = this.app.vault.getAbstractFileByPath(scope.path);
+        return scope.type === "folder" ? root instanceof TFolder : root instanceof TFile;
+    }
+
+    private hasRunPermission(space: PublishedSpace, checkRoot = true): boolean {
         const local = (this.store as any).settings.local;
+        if (!this.auth.isSignedIn()) return false;
         return (space.publishRegion ?? "cn") === this.auth.activeRegion()
             && this.authority.canRun(space as PublishedSpace & RunState)
             && (space as any).confirmationScope === `${space.scope.type}:${space.scope.path}`
+            && space.confirmationVault === this.publicationVaultId()
+            && (!checkRoot || this.publicationRootExists(space.scope))
             && (space as any).confirmationAccount === String(local.smartkeepAccountId || "");
     }
 
@@ -716,7 +745,8 @@ export class PublishService {
     }
 
     canConfirm(space: PublishedSpace): boolean {
-        return !this.publishWritesPaused() && space.scopeKnown !== false && space.reconciliationStatus !== "remote_withdrawn";
+        return !this.publishWritesPaused() && this.accountSpaces().includes(space)
+            && space.scopeKnown !== false && space.reconciliationStatus !== "remote_withdrawn";
     }
 
     statusLabel(space: PublishedSpace): string {
@@ -754,6 +784,10 @@ export class PublishService {
         const files = this.app.vault.getMarkdownFiles().filter((file) => scopeContains(space.scope, file.path));
         if (!files.length) throw new Error("原发布范围当前不存在，无法解除升级保护");
         const scope = space.scope.type === "vault" ? "整个知识库" : space.scope.path;
+        const vault = this.publicationVaultId();
+        const scopeIdentity = `${space.scope.type}:${space.scope.path}`;
+        const version = space.cloudVersion;
+        const account = this.store.settings.local.smartkeepAccountId;
         const isCurrent = this.sessionGuard();
         const approved = await confirm(
             this.app,
@@ -761,8 +795,11 @@ export class PublishService {
             localize("请确认当前账号拥有“{0}”，并确认继续使用原范围：{1}。确认后恢复此范围 Markdown 新增、修改和删除的持续同步。", space.title, scope),
             localize("确认并恢复"),
         );
-        if (!approved || !isCurrent() || !this.spaces().includes(space)) return;
+        if (!approved || !isCurrent() || !this.canConfirm(space) || vault !== this.publicationVaultId()
+            || version !== space.cloudVersion || account !== this.store.settings.local.smartkeepAccountId
+            || scopeIdentity !== `${space.scope.type}:${space.scope.path}` || !this.publicationRootExists(space.scope)) return;
         this.authority.confirm(space as PublishedSpace & RunState);
+        space.confirmationVault = vault;
         (space as any).confirmationScope = `${space.scope.type}:${space.scope.path}`;
         (space as any).confirmationAccount = (this.store as any).settings.local.smartkeepAccountId || "";
         space.operationStatus = "success";
@@ -793,20 +830,16 @@ export class PublishService {
         this.clearFeedbackSummary();
         for (const timer of this.updateTimers.values()) window.clearTimeout(timer);
         this.updateTimers.clear();
-        const stopped = this.authority.suspend();
-        for (const space of this.spaces()) {
-            (space as any).runAllowed = false;
-            (space as any).confirmed = false;
-        }
-        await (this.store as any).save();
-        await stopped;
-        await (this.store as any).save();
+        await this.authority.suspend();
+        await this.store.save();
     }
 
     async resumeAfterSignIn(): Promise<void> {
         if (this.disposed) return;
         this.signingOut = false;
         this.resuming = true;
+        this.accountSpaceIds.clear();
+        this.accountSpaceAccount = "";
         const epoch = this.reconciliationEpoch;
         this.authority.resume();
         try {
@@ -820,6 +853,17 @@ export class PublishService {
             if (this.spaces().includes(space)) this.scheduleContinuousSync(space);
         }
         this.deferredUpdates.clear();
+        this.app.workspace.onLayoutReady(() => {
+            if (epoch !== this.reconciliationEpoch) return;
+            for (const space of this.accountSpaces()) {
+                if (space.reconciliationStatus === "matched" && this.hasRunPermission(space, false)
+                    && !this.publicationRootExists(space.scope)) {
+                    this.pauseForScopeChange(space);
+                    void this.store.save();
+                }
+            }
+            this.checkContinuousSync();
+        });
     }
 
     hasPendingCreates(): boolean {
@@ -918,6 +962,11 @@ export class PublishService {
             const remotes = Array.isArray(result.spaces) ? result.spaces : [];
             const remoteById = new Map(remotes.map((item: any) => [String(item.id), item]));
             for (const local of [...this.spaces()]) {
+                if ((local as any).confirmationAccount && (local as any).confirmationAccount !== account) {
+                    await this.authority.isolate(local as PublishedSpace & RunState);
+                    if (!isCurrent()) return;
+                    continue;
+                }
                 const remote: any = remoteById.get(local.id);
                 if (!remote) {
                     if (!this.spaces().includes(local)) continue;
@@ -974,7 +1023,13 @@ export class PublishService {
                     local.statusMessage = "云端当前没有正文，如需恢复必须人工确认";
                 } else if (!this.isBusy(local) && !(local.operationStatus === "failed" && local.pendingOperation)) {
                     local.reconciliationStatus = "matched";
-                    const canRun = this.hasRunPermission(local);
+                    const canRun = previousVersion > 0 && previousVersion === remoteVersion
+                        && local.scope.type === remote.scopeType
+                        && this.hasRunPermission(local, this.app.workspace.layoutReady);
+                    if (!canRun) {
+                        await this.authority.isolate(local as PublishedSpace & RunState);
+                        if (!isCurrent()) return;
+                    }
                     local.operationStatus = canRun ? "success" : "needs_confirmation";
                     local.statusMessage = canRun ? "本地记录与云端公开状态一致" : "云端状态已确认，等待确认本地范围";
                 }
@@ -1154,6 +1209,7 @@ export class PublishService {
         if (this.hasBlockingFailure()) throw new Error("发布状态尚未恢复，请先重新对账");
         if (this.creating) throw new Error("已有发布任务正在执行，请稍后再试");
         const operationState: RunState = { confirmed: true, runAllowed: true };
+        const vault = this.publicationVaultId();
         const operation = this.authority.start(operationState);
         this.creating = true;
         let remoteId = "";
@@ -1178,6 +1234,7 @@ export class PublishService {
             title: options.title,
             access: options.access,
             scope: preview.scope,
+            confirmationVault: vault,
             createdAt: Date.now(),
         };
         try {
@@ -1240,6 +1297,7 @@ export class PublishService {
                 confirmed: true,
                 runAllowed: true,
                 confirmationScope: `${preview.scope.type}:${preview.scope.path}`,
+                confirmationVault: vault,
                 confirmationAccount: String(local.smartkeepAccountId || ""),
             } as PublishedSpace;
             const previousResult = await this.api<any>(
@@ -1660,19 +1718,26 @@ export class PublishService {
         this.applyVaultRename(file, oldRoot, newRoot);
     }
 
+    private pauseForScopeChange(space: PublishedSpace): void {
+        void this.authority.isolate(space as PublishedSpace & RunState);
+        space.operationStatus = "needs_confirmation";
+        space.reconciliationStatus = "pending_confirmation";
+        space.statusMessage = "云端状态已确认，等待确认本地范围";
+    }
+
     private applyVaultRename(file: TAbstractFile, oldRoot: string, newRoot: string): void {
         if (this.updateJobs.size) {
             void Promise.allSettled([...this.updateJobs.values()]).then(() => this.applyVaultRename(file, oldRoot, newRoot));
             return;
         }
         for (const space of this.spaces()) {
-            if (!this.hasRunPermission(space)) continue;
+            if (!this.hasRunPermission(space, false)) continue;
             if (space.operationStatus === "failed") continue;
             let changed = false;
-            // Follow a rename of the publication root itself, retaining its trusted binding.
+            // Keep the tracked paths after a rename, and require approval of the new range.
             if (normalize(space.scope.path) === oldRoot || normalize(space.scope.path).startsWith(`${oldRoot}/`)) {
                 space.scope.path = `${newRoot}${normalize(space.scope.path).slice(oldRoot.length)}`;
-                (space as any).confirmationScope = `${space.scope.type}:${space.scope.path}`;
+                this.pauseForScopeChange(space);
                 changed = true;
             }
             for (const doc of space.documents) {
@@ -1715,7 +1780,13 @@ export class PublishService {
     onVaultDelete(file: TAbstractFile): void {
         const deletedRoot = normalize(file.path);
         for (const space of this.spaces()) {
-            if (!this.hasRunPermission(space)) continue;
+            if (!this.hasRunPermission(space, false)) continue;
+            const root = normalize(space.scope.path);
+            if (root === deletedRoot || root.startsWith(`${deletedRoot}/`)) {
+                this.pauseForScopeChange(space);
+                void this.store.save();
+                continue;
+            }
             const previouslyPending = space.pendingDocuments.length;
             space.pendingDocuments = space.pendingDocuments.filter((path) => {
                 const current = normalize(path);
@@ -1939,6 +2010,7 @@ export class PublishService {
                 continue;
             }
             let space = this.spaces().find((entry) => entry.id === remote.id);
+            const approvedHere = item.confirmationVault === this.publicationVaultId();
             if (!space) space = {
                 publishRegion: region,
                 id: remote.id,
@@ -1959,8 +2031,9 @@ export class PublishService {
                 operationStatus: "preparing",
                 statusMessage: "正在查询首次发布的原业务凭证",
                 scopeKnown: true,
-                confirmed: true,
-                runAllowed: true,
+                confirmed: approvedHere,
+                runAllowed: approvedHere,
+                confirmationVault: item.confirmationVault,
                 confirmationScope: `${item.scope.type}:${item.scope.path}`,
                 confirmationAccount: String(local.smartkeepAccountId || ""),
             } as PublishedSpace;
