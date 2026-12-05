@@ -407,20 +407,20 @@ export class ExternalFilterModal extends Modal {
         // 6. 底部操作栏
         const actions = this.contentEl.createDiv({ cls: "smartmd-external-actions" });
         actions.createEl("button", { text: localize("取消") }).onclick = () => this.close();
-        const saveBtn = actions.createEl("button", { text: localize("保存并立即生效"), cls: "mod-cta" });
+        const saveBtn = actions.createEl("button", { text: localize("保存规则"), cls: "mod-cta" });
         saveBtn.onclick = async () => {
             saveBtn.disabled = true;
-            saveBtn.setText(localize("正在保存并重校准…"));
+            saveBtn.setText(localize("正在保存规则…"));
             try {
                 await this.service.updateFilterConfig(this.binding.id, this.filterConfig);
-                new Notice(localize("已更新“{0}”的筛选规则并完成同步基线重校准！", this.binding.nickname), 5000);
+                new Notice(localize("已保存“{0}”的筛选规则，将在同步时应用。", this.binding.nickname), 5000);
                 this.close();
                 this.onSaved?.();
             } catch (err: any) {
                 new Notice(localize("保存失败：{0}", localizeMessage(String(err.message || err))), 8000);
             } finally {
                 saveBtn.disabled = false;
-                saveBtn.setText(localize("保存并立即生效"));
+                saveBtn.setText(localize("保存规则"));
             }
         };
     }
@@ -723,29 +723,54 @@ export class ExternalSyncService {
 
     async updateFilterConfig(id: string, filterConfig: ExternalFilterConfig): Promise<void> {
         const binding = this.bindings().find((item) => item.id === id);
-        if (!binding) return;
+        if (!binding) throw new Error(localize("同步文件夹已解除绑定。"));
         const issues = FilterMatcher.validateConfig(filterConfig);
         if (issues.length) throw new Error("筛选规则不安全：" + issues.join("；"));
-        // Wait for the old job before publishing a new configuration.
-        // 并发保护：如果当前正在运行旧任务，等待旧任务完全结束
-        while (this.syncJobs.has(id) || this.running.has(id)) {
-            const existingJob = this.syncJobs.get(id);
-            if (existingJob) {
-                try { await existingJob; } catch {}
-                if (this.syncJobs.get(id) === existingJob) {
-                    this.syncJobs.delete(id);
-                }
-            } else {
-                await new Promise((r) => setTimeout(r, 10));
+
+        const next: ExternalFilterConfig = JSON.parse(JSON.stringify(filterConfig));
+        next.filterHash = FilterMatcher.computeFilterHash(next);
+
+        const active = this.syncJobs.get(id);
+        if (active) {
+            let timeout: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([
+                    active.catch(() => undefined),
+                    new Promise<void>((_, reject) => {
+                        timeout = setTimeout(() => reject(new Error(localize("这次同步还没结束，规则尚未保存。稍后可再次保存。"))), 4000);
+                    }),
+                ]);
+            } finally {
+                clearTimeout(timeout);
             }
         }
+        if (!this.bindings().includes(binding)) throw new Error(localize("同步文件夹已解除绑定。"));
+        if (this.syncJobs.has(id) || this.running.has(id)) {
+            throw new Error(localize("这次同步还没结束，规则尚未保存。稍后可再次保存。"));
+        }
 
-        filterConfig.filterHash = FilterMatcher.computeFilterHash(filterConfig);
-        binding.filterConfig = JSON.parse(JSON.stringify(filterConfig));
-        await (this.store as any).save();
-        await this.syncBinding(binding);
-        if (binding.status === "offline" || binding.status === "failed") {
-            throw new Error("规则已保存但尚未安全执行，请检查源目录与恢复情况");
+        const assertBound = () => {
+            if (!this.bindings().includes(binding)) throw new Error(localize("同步文件夹已解除绑定。"));
+        };
+        const saveJob = this.store.saveWithIdentityGuard(assertBound, () => {
+            const previous = binding.filterConfig;
+            binding.filterConfig = next;
+            return () => { binding.filterConfig = previous; };
+        });
+        const trackedSave = saveJob.catch(() => undefined);
+        this.syncJobs.set(id, trackedSave);
+        try {
+            await saveJob;
+        } finally {
+            if (this.syncJobs.get(id) === trackedSave) this.syncJobs.delete(id);
+        }
+
+        assertBound();
+        // Reconciliation owns its status and can take much longer than saving.
+        if (this.bindings().includes(binding)) {
+            void this.syncBinding(binding).catch((error) => {
+                new Notice(localize("规则已保存，同步未完成：{0}", localizeMessage(String(error?.message || error))), 8000);
+            });
         }
     }
 
@@ -1329,7 +1354,8 @@ export class ExternalSyncService {
                 binding.filterConfig.filterHash = currentFilterHash;
             }
             if ((binding.appliedFilterHash || "") !== currentFilterHash) {
-                await this.reconcileBaseline(binding);
+                await this.reconcileBaseline(binding, ticket);
+                if (!this.isCurrent(binding, ticket)) return;
             }
 
             const stat = await this.fs.promises.stat(binding.externalPath).catch(() => null);
@@ -1592,7 +1618,7 @@ export class ExternalSyncService {
         }
     }
 
-    private async reconcileBaseline(binding: any): Promise<void> {
+    private async reconcileBaseline(binding: any, ticket: RunTicket): Promise<void> {
         // Never prune a Vault mirror while the source directory identity is
         // unknown, even if a filter rule changed.
         await this.assertBindingRoot(binding);
@@ -1601,6 +1627,8 @@ export class ExternalSyncService {
         const targetPrefix = `${normalizePath(binding.targetPath)}/`;
         let prunedCount = 0;
         const affectedFolderPaths = new Set<string>();
+
+        if (!this.isCurrent(binding, ticket)) return;
 
         // 1. 扫描 Vault 中该 binding 目标目录下的所有 Markdown 文件
         const vaultFiles = typeof this.app.vault.getMarkdownFiles === "function"
@@ -1662,6 +1690,7 @@ export class ExternalSyncService {
                 }
                 isDirty = localContent !== extContent;
 
+                if (!this.isCurrent(binding, ticket)) return;
                 if (isDirty) {
                     await this.createRecovery(binding, relPath, localContent, "vault");
                 }
@@ -1680,13 +1709,16 @@ export class ExternalSyncService {
                     await this.app.vault.read(file) !== localContent) {
                     throw new Error("镜像版本或冲突状态在移除前发生变化，安全停止");
                 }
-                await (this.app.vault as any).trash(file, false);
-                prunedCount++;
-
-                // 4. 从基线解绑
-                if (binding.fileStates && binding.fileStates[relPath]) {
+                if (!this.isCurrent(binding, ticket)) return;
+                this.authority.beginFinal(ticket);
+                try {
+                    await this.app.vault.trash(file, false);
+                    prunedCount++;
                     delete binding.fileStates[relPath];
+                } finally {
+                    this.authority.finishFinal(ticket);
                 }
+
 
                 // A filter update never destroys unresolved conflict records
                 // or their independently recoverable snapshots.
@@ -1700,26 +1732,21 @@ export class ExternalSyncService {
         for (const dirPath of sortedDirs) {
             if (dirPath === normalizedTarget) continue; // 坚决不删除 targetPath 自身
 
-            const abstractFolder = this.app.vault.getAbstractFileByPath(dirPath);
-            if (!abstractFolder) continue;
-
-            // 仅当目录彻底变空时才修剪（若含有非 md 资产则坚决保留）
-            let isEmpty = false;
-            if (abstractFolder instanceof TFolder) {
-                isEmpty = abstractFolder.children.length === 0;
-            } else {
-                const allFiles = typeof this.app.vault.getFiles === "function" ? this.app.vault.getFiles() : [];
-                isEmpty = !allFiles.some((f: any) => f.path.startsWith(`${dirPath}/`));
-            }
-
-            if (isEmpty) {
-                if (typeof (this.app.vault as any).trash === "function") {
-                    await (this.app.vault as any).trash(abstractFolder, false);
-                } else if (typeof (this.app.vault as any).delete === "function") {
-                    await (this.app.vault as any).delete(abstractFolder);
-                }
+            const folder = this.app.vault.getAbstractFileByPath(dirPath);
+            if (!(folder instanceof TFolder) || folder.children.length !== 0) continue;
+            const contents = await this.app.vault.adapter.list(dirPath);
+            if (contents.files.length || contents.folders.length) continue;
+            if (!this.isCurrent(binding, ticket)) return;
+            if (this.app.vault.getAbstractFileByPath(dirPath) !== folder || folder.children.length) continue;
+            this.authority.beginFinal(ticket);
+            try {
+                await this.app.vault.trash(folder, false);
+            } finally {
+                this.authority.finishFinal(ticket);
             }
         }
+
+        if (!this.isCurrent(binding, ticket)) return;
 
         // 7. 处理之前不在 vault 中但记录在 fileStates 中的死项
         if (binding.fileStates) {
