@@ -9,7 +9,7 @@ import {
     TFile,
     TFolder,
 } from "obsidian";
-import { SmartMDStore } from "./core";
+import { sha256Text, SmartMDStore } from "./core";
 import { SmartKeepAuth } from "./smartkeep-auth";
 import {
     PublishedDocument,
@@ -472,6 +472,8 @@ export class PublishService {
     private creating = false;
     private accountSpaceIds = new Set<string>();
     private accountSpaceAccount = "";
+    private remoteFolders = new Map<string, { spaceId: string; code: string }>();
+    private remoteFolderContext = "";
     private authority = new OperationAuthority();
     private reconciliationJob: Promise<void> | null = null;
     private reconciliationEpoch = 0;
@@ -796,9 +798,29 @@ export class PublishService {
             localize("请确认当前账号拥有“{0}”，并确认继续使用原范围：{1}。确认后恢复此范围 Markdown 新增、修改和删除的持续同步。", space.title, scope),
             localize("确认并恢复"),
         );
-        if (!approved || !isCurrent() || !this.canConfirm(space) || vault !== this.publicationVaultId()
-            || version !== space.cloudVersion || account !== this.store.settings.local.smartkeepAccountId
-            || scopeIdentity !== `${space.scope.type}:${space.scope.path}` || !this.publicationRootExists(space.scope)) return;
+        const canResume = () => isCurrent() && this.canConfirm(space) && vault === this.publicationVaultId()
+            && version === space.cloudVersion && account === this.store.settings.local.smartkeepAccountId
+            && scopeIdentity === `${space.scope.type}:${space.scope.path}` && this.publicationRootExists(space.scope);
+        if (!approved || !canResume()) return;
+        const folderVault = this.folderVaultIdentity();
+        const priorScope = String((space as any).confirmationScope || "");
+        if (folderVault && space.scope.type === "folder" && priorScope.startsWith("folder:") && priorScope !== scopeIdentity) {
+            const previousPath = priorScope.slice("folder:".length);
+            const [folderScopeKey, previousFolderScopeKey] = await Promise.all([
+                this.folderScopeKey(folderVault, space.scope.path),
+                this.folderScopeKey(folderVault, previousPath),
+            ]);
+            if (!canResume() || folderVault !== this.folderVaultIdentity()) return;
+            const binding = await this.api<{bound?: boolean}>("PUT", `/api/v1/spaces/${encodeURIComponent(space.id)}/folder-scope`,
+                { folderScopeKey, previousFolderScopeKey, expectedVersion: version }, [], () => {
+                    if (!canResume() || folderVault !== this.folderVaultIdentity()) {
+                        throw new Error(localize("发布登录已变化，请重新开始操作"));
+                    }
+                });
+            if (!canResume() || folderVault !== this.folderVaultIdentity()) return;
+            if (!binding.bound) throw new Error(localize("无法核对文件夹发布状态"));
+            this.remoteFolders.delete(normalize(previousPath));
+        }
         this.authority.confirm(space as PublishedSpace & RunState);
         space.confirmationVault = vault;
         (space as any).confirmationScope = `${space.scope.type}:${space.scope.path}`;
@@ -896,6 +918,9 @@ export class PublishService {
         const spaces = this.allSpaces();
         const index = spaces.indexOf(space);
         if (index >= 0) spaces.splice(index, 1);
+        for (const [path, remote] of this.remoteFolders) {
+            if (remote.spaceId === space.id) this.remoteFolders.delete(path);
+        }
     }
 
     openManager(): void {
@@ -961,6 +986,8 @@ export class PublishService {
                 throw new Error("发布账号已变化，请重新查询账号空间");
             }
             const remotes = Array.isArray(result.spaces) ? result.spaces : [];
+            const folderVault = this.folderVaultIdentity();
+            const folderContext = this.folderContext();
             const remoteById = new Map(remotes.map((item: any) => [String(item.id), item]));
             for (const local of [...this.spaces()]) {
                 if ((local as any).confirmationAccount && (local as any).confirmationAccount !== account) {
@@ -980,6 +1007,18 @@ export class PublishService {
                     continue;
                 }
                 remoteById.delete(local.id);
+                if (folderVault && remote.folderScopeKey === null && remote.scopeType === "folder" && remote.documents?.length
+                    && local.scopeKnown !== false && local.scope.type === "folder"
+                    && this.hasRunPermission(local, false)) {
+                    const folderScopeKey = await this.folderScopeKey(folderVault, local.scope.path);
+                    if (!isCurrent() || folderContext !== this.folderContext()) return;
+                    const binding = await this.api<any>("PUT", `/api/v1/spaces/${encodeURIComponent(local.id)}/folder-scope`,
+                        { folderScopeKey }, [404, 409], () => {
+                            if (folderContext !== this.folderContext()) throw new Error("知识库连接已变化");
+                        }, true);
+                    if (!isCurrent() || folderContext !== this.folderContext()) return;
+                    if (binding.bound === true) remote.folderScopeKey = folderScopeKey;
+                }
                 this.clearWithdrawn({ ...local, ...remote });
                 const previousVersion = Number(local.cloudVersion || 0);
                 const remoteVersion = Number(remote.version ?? remote.updatedAt ?? 0);
@@ -1073,6 +1112,15 @@ export class PublishService {
                     confirmationAccount: "",
                 } as PublishedSpace);
             }
+            await this.indexPublishedFolders(remotes, folderVault, folderContext);
+            if (!isCurrent()) return;
+            if (!this.app.workspace.layoutReady) {
+                this.app.workspace.onLayoutReady(() => {
+                    if (isCurrent() && folderContext === this.folderContext()) {
+                        void this.indexPublishedFolders(remotes, folderVault, folderContext);
+                    }
+                });
+            }
             this.accountSpaceIds = new Set<string>(remotes.map((remote: any) => String(remote.id)));
             this.accountSpaceAccount = account;
             await (this.store as any).save();
@@ -1092,6 +1140,40 @@ export class PublishService {
         } finally {
             if (this.reconciliationJob === job) this.reconciliationJob = null;
         }
+    }
+
+    private folderVaultIdentity(): string {
+        const { oneDrive, microsoftAccountId } = this.store.settings.local;
+        const vaultId = oneDrive.cloudVaultId || oneDrive.vaultId;
+        return vaultId && microsoftAccountId && oneDrive.firstSyncCompleted
+            && oneDrive.confirmationAccountId === microsoftAccountId
+            && oneDrive.confirmationVaultId === vaultId
+            ? JSON.stringify([microsoftAccountId, vaultId]) : "";
+    }
+
+    private folderScopeKey(vault: string, path: string): Promise<string> {
+        return sha256Text(JSON.stringify([vault, normalize(path)]));
+    }
+
+    private folderContext(): string {
+        return JSON.stringify([this.auth.activeRegion(), this.store.settings.local.smartkeepAccountId,
+            this.folderVaultIdentity()]);
+    }
+
+    private async indexPublishedFolders(remotes: any[], vault: string, context: string): Promise<void> {
+        const entries = new Map<string, { spaceId: string; code: string }>();
+        const byKey = new Map(remotes.filter(space => space.scopeType === "folder" && space.folderScopeKey && space.code)
+            .map(space => [space.folderScopeKey, space]));
+        if (vault && byKey.size) {
+            const folders = this.app.vault.getAllLoadedFiles().filter(file => file instanceof TFolder);
+            for (const file of folders) {
+                const remote = byKey.get(await this.folderScopeKey(vault, file.path));
+                if (remote) entries.set(normalize(file.path), { spaceId: remote.id, code: remote.code });
+            }
+        }
+        if (context !== this.folderContext()) return;
+        this.remoteFolders = entries;
+        this.remoteFolderContext = context;
     }
 
     publishedLink(path: string): { url: string; documentPublished: boolean; spaceId: string } | null {
@@ -1115,6 +1197,8 @@ export class PublishService {
                 return { url: `${base}/s/${encodeURIComponent(space.code)}/${encoded}`, documentPublished: true, spaceId: space.id };
             }
         }
+        const remote = this.remoteFolderContext === this.folderContext() ? this.remoteFolders.get(target) : undefined;
+        if (remote) return { url: `${base}/s/${encodeURIComponent(remote.code)}/`, documentPublished: false, spaceId: remote.spaceId };
         const space = candidates.sort((a, b) => normalize(b.scope.path).length - normalize(a.scope.path).length)[0];
         return space ? { url: `${base}/s/${encodeURIComponent(space.code)}/`, documentPublished: false, spaceId: space.id } : null;
     }
@@ -1143,6 +1227,29 @@ export class PublishService {
     private async startPublish(scope: PublishScope): Promise<void> {
         if (!this.auth.isSignedIn()) return void new Notice(localize("请先登录 SmartKeep 账号，再开始发布"));
         if (this.publishWritesPaused()) return void new Notice(localize("发布服务正在初始化或退出，请稍后再试"));
+        if (scope.type === "folder" && this.folderVaultIdentity()) {
+            const guard = this.sessionGuard();
+            const folderContext = this.folderContext();
+            try {
+                const result = await this.api<any>("GET", "/api/v1/spaces", undefined, [], undefined, true);
+                if (!guard() || folderContext !== this.folderContext()) return;
+                if (!Array.isArray(result.spaces)) throw new Error(localize("无法核对文件夹发布状态"));
+                const key = await this.folderScopeKey(this.folderVaultIdentity(), scope.path);
+                if (!guard() || folderContext !== this.folderContext()) return;
+                const remote = result.spaces.find((item: any) => item.scopeType === "folder" && item.folderScopeKey === key && item.code);
+                if (remote) {
+                    if (this.remoteFolderContext !== folderContext) this.remoteFolders.clear();
+                    this.remoteFolders.set(normalize(scope.path), { spaceId: remote.id, code: remote.code });
+                    this.remoteFolderContext = folderContext;
+                    window.open(`${this.auth.serverBase()}/s/${encodeURIComponent(remote.code)}/`, "_blank");
+                    return;
+                }
+                this.remoteFolders.delete(normalize(scope.path));
+            } catch {
+                new Notice(localize("无法核对文件夹发布状态"));
+                return;
+            }
+        }
         const existing = this.publishedLink(scope.path);
         if (existing) {
             new Notice(localize("此范围已有发布空间，范围内的新增、修改和删除将自动同步。"));
@@ -1211,6 +1318,14 @@ export class PublishService {
         if (this.creating) throw new Error("已有发布任务正在执行，请稍后再试");
         const operationState: RunState = { confirmed: true, runAllowed: true };
         const vault = this.publicationVaultId();
+        const folderVault = this.folderVaultIdentity();
+        const session = this.sessionGuard();
+        const folderScopeKey = folderVault && preview.scope.type === "folder"
+            ? await this.folderScopeKey(folderVault, preview.scope.path) : undefined;
+        if (!session() || folderVault !== this.folderVaultIdentity() || this.publishWritesPaused()) {
+            throw new Error(localize("发布登录已变化，请重新开始操作"));
+        }
+        if (this.creating) throw new Error("已有发布任务正在执行，请稍后再试");
         const operation = this.authority.start(operationState);
         this.creating = true;
         let remoteId = "";
@@ -1259,6 +1374,7 @@ export class PublishService {
                     access: options.access,
                     password: options.password || undefined,
                     scopeType: preview.scope.type,
+                    folderScopeKey,
                     requestId,
                 });
                 this.authority.finishFinal(operation);
