@@ -1117,5 +1117,6 @@
     border-inline-start: 1px solid var(--background-modifier-border);
 }
 
+.smartmd-binding-status { overflow-wrap: anywhere; }
 .smartmd-binding-status:empty { display: none; }
 .smartmd-binding-progress { width: 100%; }

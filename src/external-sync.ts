@@ -15,7 +15,6 @@ import { FilterMatcher } from "./filter-matcher";
 
 declare const require: any;
 
-const RECOVERY_PROTECTION_MS = 7 * 24 * 60 * 60 * 1000;
 class RecoveryCapacityError extends Error {}
 class ExternalVersionChangedError extends Error {
     constructor(message: string, readonly committedContent?: string) {
@@ -88,6 +87,11 @@ function renderPreviewFolder(container: HTMLElement, folder: PreviewFolder): voi
     });
 }
 
+/** Obsidian excludes dot paths from its note index. */
+function isHiddenNotePath(relativePath: string): boolean {
+    return relativePath.split(/[\\/]/).some(part => part.startsWith("."));
+}
+
 function uid(prefix: string): string {
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
@@ -99,7 +103,7 @@ async function digest(content: string): Promise<string> {
 }
 
 function safeName(value: string): string {
-    return value.replace(/[\\/:*?"<>|]/g, "-").trim() || "外部文件夹";
+    return value.replace(/[\\/:*?"<>|]/g, "-").trim().replace(/^[. ]+|[. ]+$/g, "") || "外部文件夹";
 }
 
 function inside(parent: string, child: string, pathApi: any): boolean {
@@ -246,6 +250,7 @@ class BindingPreviewModal extends Modal {
         this.contentEl.createEl("p", { text: localize("发现 {0} 篇 Markdown。", this.preview.markdownCount) });
         const tree = this.contentEl.createDiv({ cls: "smartmd-binding-tree" });
         renderPreviewFolder(tree, previewTree(this.preview.rootName, this.preview.paths));
+        this.contentEl.createEl("p", { text: localize("隐藏文件和文件夹不参与同步。"), cls: "setting-item-description" });
         if (this.preview.filterSummary) {
             this.contentEl.createEl("p", { text: localize("筛选设定：{0}", localizeMessage(this.preview.filterSummary)), cls: "setting-item-description" });
         }
@@ -857,9 +862,9 @@ export class ExternalSyncService {
         const binding = this.bindings().find((b: any) => b.id === bindingId);
         if (!binding) return [];
         return Object.entries(binding.fileStates || {})
-            .filter(([, entry]) => {
+            .filter(([path, entry]) => {
                 const state: any = entry;
-                return state?.pendingDeletion === "vault" || state?.protectedDelete === "external";
+                return !isHiddenNotePath(path) && (state?.pendingDeletion === "vault" || state?.protectedDelete === "external");
             })
             .map(([relativePath, entry]) => {
                 const state: any = entry;
@@ -946,7 +951,7 @@ export class ExternalSyncService {
         const binding = this.bindings().find((b: any) => b.id === bindingId);
         if (!binding) return [];
         return Object.entries(binding.fileStates || {})
-            .filter(([, state]) => (state as any)?.pendingExport === true)
+            .filter(([path, state]) => !isHiddenNotePath(path) && (state as any)?.pendingExport === true)
             .map(([relativePath, state]) => ({
                 relativePath,
                 vaultPath: normalizePath(binding.targetPath + "/" + relativePath),
@@ -1021,6 +1026,7 @@ export class ExternalSyncService {
     statusLabel(status: string): string {
         return ({
             pending: "待确认",
+            recovery_full: "部分文件待同步",
             scanning: "首次扫描",
             active: "同步正常",
             paused: "已暂停",
@@ -1334,6 +1340,7 @@ export class ExternalSyncService {
     }
 
     private async assertBindingRoot(binding: any): Promise<void> {
+        if (isHiddenNotePath(binding.targetPath)) throw new Error(localize("知识库目标位于隐藏文件夹中，已停止同步。"));
         const actual = await this.canonicalPath(binding.externalPath);
         const stat = await this.fs.promises.stat(actual);
         if (!stat.isDirectory() ||
@@ -1383,7 +1390,7 @@ export class ExternalSyncService {
             const entries = await this.readExternalDirectory(current);
             for (const entry of entries) {
                 const absolutePath = this.path.join(current, entry.name);
-                if (entry.isSymbolicLink()) continue;
+                if (entry.isSymbolicLink() || entry.name.startsWith(".")) continue;
                 if (entry.isDirectory()) {
                     const dirRel = normalizePath(this.path.relative(root, absolutePath));
                     // 目录级早期剪枝（Directory Pruning）：命中系统不可逾越黑名单或排除规则直接短路 O(1) 跳过子树
@@ -1430,6 +1437,7 @@ export class ExternalSyncService {
         for (const file of this.app.vault.getMarkdownFiles()) {
             if (!file.path.startsWith(prefix)) continue;
             const relPath = file.path.slice(prefix.length);
+            if (isHiddenNotePath(relPath)) continue;
             // 双向对称性网关拦截：受排除路径下的本地文件不参与双向对账
             if (!FilterMatcher.isFileAccepted(relPath, binding.filterConfig)) {
                 continue;
@@ -1583,6 +1591,11 @@ export class ExternalSyncService {
                 const ext = external.get(relativePath);
                 const local = vault.get(relativePath);
                 const old = previous[relativePath];
+                // The Vault index cannot prove whether a hidden mirror is present.
+                if (isHiddenNotePath(relativePath)) {
+                    if (old) next[relativePath] = old;
+                    continue;
+                }
                 if (unstablePaths.has(relativePath)) {
                     if (old) next[relativePath] = old;
                     filesChangedDuringScan++;
@@ -1763,14 +1776,14 @@ export class ExternalSyncService {
             if (copiedFiles || trashedFiles || (!binding.lastSuccessAt && !binding.pendingCount)) binding.lastSuccessAt = Date.now();
             binding.lastError = trashFailures
                 ? localize("有 {0} 篇文档暂时无法移到系统回收站，会自动重试。", trashFailures)
-                : blockedByCapacity ? localize("恢复区已满，已跳过 {0} 个需要备份的文件。", blockedByCapacity)
+                : blockedByCapacity ? localize("恢复区没有可清理的旧备份，已保留 {0} 个待同步文件的原件。", blockedByCapacity)
                 : filesChangedDuringScan ? localize("有 {0} 个文件在同步时发生了变化，会自动重试。", filesChangedDuringScan)
                 : preservedMirrors
                 ? localize("已保留 {0} 篇无法确认是旧副本的知识库文档。", preservedMirrors)
                 : protectedDeletes
                 ? localize("已保留 {0} 篇外部原稿。", protectedDeletes)
                 : "";
-            binding.status = (binding.conflicts || []).length ? "conflict" : "active";
+            binding.status = blockedByCapacity ? "recovery_full" : (binding.conflicts || []).length ? "conflict" : "active";
             await (this.store as any).save();
         } catch (error: any) {
             if (!this.isCurrent(binding, ticket)) return;
@@ -1835,6 +1848,7 @@ export class ExternalSyncService {
         for (const file of vaultFiles) {
             if (!file.path.startsWith(targetPrefix)) continue;
             const relPath = file.path.slice(targetPrefix.length);
+            if (isHiddenNotePath(relPath)) continue;
 
             // 判定是否不符合新筛选规则
             if (!FilterMatcher.isFileAccepted(relPath, config)) {
@@ -2512,12 +2526,7 @@ export class ExternalSyncService {
         const contentHash = await digest(content);
         const duplicate = records.find((item: any) => item.storage === "local-v1" &&
             item.relativePath === relativePath && item.contentHash === contentHash);
-        if (duplicate) {
-            await this.readRecoveryContent(binding, duplicate);
-            if (!overwrite) duplicate.protected = true;
-            await this.store.save();
-            return duplicate;
-        }
+        if (duplicate) await this.readRecoveryContent(binding, duplicate);
         const root = await this.recoveryDirectory(binding, true);
         const maxBytes = 512 * 1024 * 1024;
         const contentBytes = new TextEncoder().encode(content).byteLength;
@@ -2530,36 +2539,74 @@ export class ExternalSyncService {
             if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("恢复区目录存在无法核验的文件");
             bytes += stat.size;
         }
-        if (count >= 100 || bytes + contentBytes > maxBytes) {
-            const eligible = records.map((item: any) => ({ owner: binding, item }))
-                .filter(({ item }) => item.storage === "local-v1" && !this.pinnedRecoveries.has(item) && !item.protected && item.replacedAt &&
-                    Math.max(item.replacedAt, item.verifiedAt) + RECOVERY_PROTECTION_MS <= Date.now())
-                .sort((a, b) => a.item.verifiedAt - b.item.verifiedAt);
-            const retiring: typeof eligible = [];
+        const canRetire = (item: any) => {
+            if (item === duplicate || item.storage !== "local-v1" || this.pinnedRecoveries.has(item) ||
+                item.protected || !Number.isFinite(item.replacedAt) || item.replacedAt <= 0) return false;
+            if (item.replacementVerified === true) return true;
+            // Older builds marked a replacement before reading the result back.
+            const baseline = binding.fileStates?.[item.relativePath];
+            return Boolean(baseline?.externalHash && baseline.externalHash === baseline.vaultHash
+                && baseline.externalHash !== item.contentHash && baseline.lastDeepHashAt >= item.replacedAt);
+        };
+        const existingCount = count;
+        const existingBytes = bytes;
+        const retiring: { item: any; size: number }[] = [];
+        const additionalCount = duplicate ? 0 : 1;
+        const additionalBytes = duplicate ? 0 : contentBytes;
+        const overCapacity = () => count + additionalCount > 100 || bytes + additionalBytes > maxBytes;
+        if (overCapacity()) {
+            const eligible = records.filter(canRetire)
+                .sort((a, b) => (a.deletedAt || a.verifiedAt) - (b.deletedAt || b.verifiedAt));
             for (const entry of eligible) {
-                if (count < 100 && bytes + contentBytes <= maxBytes) break;
-                if (!entries.includes(entry.item.storagePath)) continue;
-                const stored = await this.readRecoveryContent(entry.owner, entry.item);
-                bytes -= new TextEncoder().encode(stored).byteLength;
+                if (!overCapacity()) break;
+                if (!entries.includes(entry.storagePath)) continue;
+                const stored = await this.readRecoveryContent(binding, entry).catch(() => undefined);
+                if (stored === undefined) continue;
+                const size = new TextEncoder().encode(stored).byteLength;
+                bytes -= size;
                 count--;
-                retiring.push(entry);
+                retiring.push({ item: entry, size });
             }
-            if (count >= 100 || bytes + contentBytes > maxBytes) throw new RecoveryCapacityError("恢复区已满");
-            for (const { owner, item } of retiring) {
-                await this.readRecoveryContent(owner, item);
-                await this.fs.promises.unlink(this.path.join(root, item.storagePath));
-                owner.recoveryItems.splice(owner.recoveryItems.indexOf(item), 1);
-                await this.store.save();
-            }
+            if (overCapacity()) throw new RecoveryCapacityError("恢复区已满");
         }
-        const id = uid("recovery");
-        const storagePath = this.recoveryFileName(binding, id);
-        await this.fs.promises.writeFile(this.path.join(root, storagePath), content, { encoding: "utf8", flag: "wx" });
-        const item = { id, relativePath, source, deletedAt: Date.now(), storagePath, storage: "local-v1",
-            verifiedAt: Date.now(), contentHash, contentBytes, protected: !overwrite };
-        await this.readRecoveryContent(binding, item);
-        records.push(item);
+        const retire = async (entry: any): Promise<void> => {
+            try {
+                await this.readRecoveryContent(binding, entry);
+                if (!canRetire(entry)) throw new Error("备份需要继续保留");
+                await this.fs.promises.unlink(this.path.join(root, entry.storagePath));
+                records.splice(records.indexOf(entry), 1);
+                await this.store.save();
+            } catch (error) {
+                throw new RecoveryCapacityError(error instanceof Error ? error.message : String(error));
+            }
+        };
+        // A previous cleanup failure may have left one extra backup. Clear it before adding another.
+        let occupied = existingCount;
+        let occupiedBytes = existingBytes;
+        while (occupied > 100 || occupiedBytes > maxBytes) {
+            const entry = retiring.shift()!;
+            await retire(entry.item);
+            occupied--;
+            occupiedBytes -= entry.size;
+        }
+        let item = duplicate;
+        if (duplicate) {
+            if (overwrite) {
+                delete duplicate.replacedAt;
+                delete duplicate.replacementVerified;
+            } else duplicate.protected = true;
+        } else {
+            const id = uid("recovery");
+            const storagePath = this.recoveryFileName(binding, id);
+            await this.fs.promises.writeFile(this.path.join(root, storagePath), content, { encoding: "utf8", flag: "wx" });
+            item = { id, relativePath, source, deletedAt: Date.now(), storagePath, storage: "local-v1",
+                verifiedAt: Date.now(), contentHash, contentBytes, protected: !overwrite };
+            await this.readRecoveryContent(binding, item);
+            records.push(item);
+        }
         await this.store.save();
+        // Keep the old backups until the replacement backup itself is verified and registered.
+        for (const entry of retiring) await retire(entry.item);
         return item;
     }
 
@@ -2796,6 +2843,7 @@ export class ExternalSyncService {
             !relativePath.toLowerCase().endsWith(".md")) {
             throw new Error("外部相对路径不安全，已拒绝读写");
         }
+        if (isHiddenNotePath(relativePath)) throw new Error(localize("隐藏文件和文件夹不参与同步。"));
         await this.assertBindingRoot(binding);
         const resolved = this.path.resolve(binding.externalPath, ...parts);
         if (!inside(binding.externalPath, resolved, this.path) ||
@@ -3013,13 +3061,16 @@ export class ExternalSyncService {
                 // Unsupported filesystems fail closed instead of using unsafe copy.
                 await this.fs.promises.link(temporary, destination);
             }
-            if (backup) backup.replacedAt = Date.now();
             const committed = await this.fs.promises.readFile(destination, "utf8").catch((error: NodeJS.ErrnoException) => {
                 if (error.code === "ENOENT") throw new ExternalVersionChangedError("同步后外部文件被移走", content);
                 throw error;
             });
             if (committed !== content) {
                 throw new ExternalVersionChangedError("提交后外部文件再次发生变化", content);
+            }
+            if (backup) {
+                backup.replacedAt = Date.now();
+                backup.replacementVerified = true;
             }
         } finally {
             if (temporaryMayBeOurs) {
@@ -3087,13 +3138,17 @@ export class ExternalSyncService {
                 }
                 if (!(await validate())) throw new ExternalVersionChangedError("最终复核发现双方再次变化，暂存内容未落地");
                 this.authority.beginFinal(ticket);
-                await this.fs.promises.link(staged, destination);
+                try {
+                    await this.fs.promises.link(staged, destination);
+                } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+                    throw new ExternalVersionChangedError(localize("知识库目标文件已存在，已保留原文件：{0}", relativePath));
+                }
                 // The desktop Vault may index the exclusive create asynchronously.
                 for (let wait = 0; wait < 40 && !this.app.vault.getAbstractFileByPath(vaultPath); wait++) {
                     await new Promise(resolve => setTimeout(resolve, 25));
                 }
             }
-            if (backup) backup.replacedAt = Date.now();
             const landed = this.app.vault.getAbstractFileByPath(vaultPath);
             if (!(landed instanceof TFile)) throw new Error("知识库提交后无法找到目标文件");
             const committed = await this.app.vault.read(landed).catch((error: NodeJS.ErrnoException) => {
@@ -3102,6 +3157,10 @@ export class ExternalSyncService {
             });
             if (committed !== content) {
                 throw new ExternalVersionChangedError("提交后知识库文件再次发生变化", content);
+            }
+            if (backup) {
+                backup.replacedAt = Date.now();
+                backup.replacementVerified = true;
             }
         } finally {
             // 落实 BL-EXT-009 与终审要求：在 finally 块中强制底层物理销毁暂存文件
