@@ -230,7 +230,7 @@ export class FilterMatcher {
         const pattern = rule.pattern.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
         if (!pattern) return false;
         if (rule.syntax === "exact") {
-            return pattern.includes("/")
+            return rule.rootRelative === true || pattern.includes("/")
                 ? path.toLowerCase() === pattern.toLowerCase()
                 : name.toLowerCase() === pattern.toLowerCase();
         }
@@ -245,7 +245,7 @@ export class FilterMatcher {
         const pattern = rule.pattern.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
         if (!pattern) return false;
         if (rule.syntax === "exact") {
-            return pattern.includes("/")
+            return rule.rootRelative === true || pattern.includes("/")
                 ? path.toLowerCase() === pattern.toLowerCase()
                 : name.toLowerCase() === pattern.toLowerCase();
         }
@@ -265,7 +265,7 @@ export class FilterMatcher {
         ];
         const activeRules = (config.userRules || [])
             .filter((r) => r.enabled !== false && r.pattern?.trim())
-            .map((r) => `${r.target || "all"}:${r.syntax || "glob"}:${r.pattern.trim()}`)
+            .map((r) => `${r.rootRelative === true ? "root:" : ""}${r.target || "all"}:${r.syntax || "glob"}:${r.pattern.trim()}`)
             .sort();
         parts.push(activeRules.join(";"));
 
@@ -298,7 +298,8 @@ export class FilterMatcher {
         // Never prune until the scanner can PROVE that no descendant can match.
         return !rules.some((r) => {
             const pattern = r.pattern.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-            if (r.target !== "folder" || r.syntax !== "exact" || !pattern.includes("/")) return true;
+            const rooted = r.rootRelative === true;
+            if (r.syntax !== "exact" || (!rooted && (r.target !== "folder" || !pattern.includes("/")))) return true;
             const p = pattern.toLowerCase(), d = rel.toLowerCase();
             return p === d || p.startsWith(d + "/") || d.startsWith(p + "/");
         });

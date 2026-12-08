@@ -997,6 +997,7 @@ export const englishMessages: Readonly<Record<string, string>> = {
     "无法恢复草稿，请重试。": "Could not restore the draft. Try again.",
     "无法核实Windows物理根": "Unable to verify Windows physical roots",
     "无法添加：{0}": "Could not add: {0}",
+    "无法读取文件夹「{0}」，请检查访问权限。": "Could not read the folder “{0}”. Check its access permissions.",
     "无法确认本事务云端登记，请人工对账。": "Unable to confirm cloud registration for this service, please reconcile manually.",
     "无法确认（禁止执行）": "Unverified (action blocked)",
     "无法自动打开微软网页，请复制上方地址到浏览器。": "Could not open the Microsoft page. Copy the address above into your browser.",

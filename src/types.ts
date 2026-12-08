@@ -601,6 +601,7 @@ export type FilterTarget = "folder" | "file" | "all";
 
 export interface FilterRuleItem {
     id: string;
+    rootRelative?: boolean;
     pattern: string;
     target: FilterTarget;
     syntax: FilterSyntax;

@@ -1013,6 +1013,7 @@ export class ExternalSyncService {
     async addBindingConfirmed(externalPath: string, nickname?: string, filterConfig?: ExternalFilterConfig): Promise<any> {
         if (!externalPath) throw new Error("请选择外部文件夹");
         const absolute = await this.validatePath(externalPath);
+        filterConfig = await this.resolveRootFolderRules(absolute, filterConfig);
         const files = await this.scanExternal(absolute, filterConfig);
         const display = safeName(nickname || this.path.basename(absolute));
         const target = await this.uniqueTarget(`外部同步文件夹/${display}`);
@@ -1028,6 +1029,7 @@ export class ExternalSyncService {
     async previewAndAdd(folderPath: string, nickname: string, filterConfig?: ExternalFilterConfig): Promise<void> {
         if (!folderPath) throw new Error("请选择外部文件夹");
         const absolute = await this.validatePath(folderPath);
+        filterConfig = await this.resolveRootFolderRules(absolute, filterConfig);
         const files = await this.scanExternal(absolute, filterConfig);
         const display = safeName(nickname || this.path.basename(absolute));
         const target = await this.uniqueTarget(`外部同步文件夹/${display}`);
@@ -1193,12 +1195,43 @@ export class ExternalSyncService {
         }
     }
 
+    private async resolveRootFolderRules(root: string, config?: ExternalFilterConfig): Promise<ExternalFilterConfig | undefined> {
+        if (config?.mode !== "include") return config;
+        // Preserve recursive basename rules unless the input names a direct child folder.
+        const folderName = (rule: FilterRuleItem) => rule.pattern.trim().replace(/[/\\]$/, "");
+        const isBareFolder = (rule: FilterRuleItem) => rule.enabled !== false && rule.target !== "file"
+            && rule.syntax === "exact" && /^[^/\\]+$/.test(folderName(rule));
+        if (!config.userRules?.some(isBareFolder)) return config;
+        const entries = await this.readExternalDirectory(root);
+        const rootFolders = new Set(entries.filter(entry => entry.isDirectory())
+            .map(entry => entry.name.toLowerCase()));
+        const userRules = config.userRules.map(rule => {
+            const name = folderName(rule);
+            return isBareFolder(rule) && rootFolders.has(name.toLowerCase())
+                ? { ...rule, target: "folder" as const, pattern: `/${name}`, rootRelative: true }
+                : rule;
+        });
+        const resolved = { ...config, userRules };
+        resolved.filterHash = FilterMatcher.computeFilterHash(resolved);
+        return resolved;
+    }
+
+    private async readExternalDirectory(path: string): Promise<import("fs").Dirent[]> {
+        try {
+            return await this.fs.promises.readdir(path, { withFileTypes: true });
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== "EACCES" && code !== "EPERM") throw error;
+            throw new Error(localize("无法读取文件夹「{0}」，请检查访问权限。", path));
+        }
+    }
+
     private async scanExternal(
         root: string, filterConfig?: ExternalFilterConfig, metadataOnly = false, unstablePaths?: Set<string>,
     ): Promise<ScannedFile[]> {
         const output: ScannedFile[] = [];
         const walk = async (current: string): Promise<void> => {
-            const entries = await this.fs.promises.readdir(current, { withFileTypes: true });
+            const entries = await this.readExternalDirectory(current);
             for (const entry of entries) {
                 const absolutePath = this.path.join(current, entry.name);
                 if (entry.isSymbolicLink()) continue;
@@ -1797,7 +1830,7 @@ export class ExternalSyncService {
         }
         try {
             await this.assertBindingRoot(binding);
-            await this.scanExternal(binding.externalPath);
+            await this.scanExternal(binding.externalPath, binding.filterConfig, true);
             const completedRoot = await this.fs.promises.stat(binding.externalPath);
             if (!completedRoot.isDirectory()) throw new Error("外部同步根目录不可用");
         } catch (error) {
