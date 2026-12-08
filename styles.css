@@ -1089,3 +1089,33 @@
 .smartmd-sync-count-failed {
     color: var(--text-error);
 }
+
+
+.smartmd-binding-tree {
+    max-height: min(32vh, 260px);
+    overflow: auto;
+    padding: 8px 10px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 8px;
+    background: var(--background-secondary);
+}
+
+.smartmd-binding-tree summary {
+    cursor: pointer;
+    font-weight: var(--font-medium);
+}
+
+.smartmd-binding-tree details,
+.smartmd-binding-tree-children > div {
+    padding-block: 3px;
+    overflow-wrap: anywhere;
+}
+
+.smartmd-binding-tree-children {
+    margin-inline-start: 10px;
+    padding-inline-start: 10px;
+    border-inline-start: 1px solid var(--background-modifier-border);
+}
+
+.smartmd-binding-status:empty { display: none; }
+.smartmd-binding-progress { width: 100%; }

@@ -36,11 +36,57 @@ type ScannedFile = {
 };
 
 type BindingPreview = {
+    rootName: string;
+    paths: string[];
     markdownCount: number;
     targetPath: string;
     conflicts: string[];
     filterSummary?: string;
 };
+
+class FirstImportPausedError extends Error {}
+
+type BindingProgress = (completed: number, total: number) => void;
+type PreviewFolder = { name: string; count: number; folders: Map<string, PreviewFolder>; files: string[] };
+
+function previewFolder(name: string): PreviewFolder {
+    return { name, count: 0, folders: new Map(), files: [] };
+}
+
+function previewTree(name: string, paths: string[]): PreviewFolder {
+    const root = previewFolder(name);
+    for (const path of paths) {
+        const parts = path.split("/");
+        const file = parts.pop()!;
+        let folder = root;
+        folder.count++;
+        for (const part of parts) {
+            let child = folder.folders.get(part);
+            if (!child) {
+                child = previewFolder(part);
+                folder.folders.set(part, child);
+            }
+            folder = child;
+            folder.count++;
+        }
+        folder.files.push(file);
+    }
+    return root;
+}
+
+function renderPreviewFolder(container: HTMLElement, folder: PreviewFolder): void {
+    const details = container.createEl("details");
+    details.createEl("summary", { text: localize("{0} · {1} 篇", folder.name, folder.count) });
+    details.addEventListener("toggle", () => {
+        if (!details.open || details.childElementCount > 1) return;
+        const children = details.createDiv({ cls: "smartmd-binding-tree-children" });
+        const compare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+        for (const child of Array.from(folder.folders.values()).sort((a, b) => compare(a.name, b.name))) {
+            renderPreviewFolder(children, child);
+        }
+        for (const file of folder.files.sort(compare)) children.createDiv({ text: file });
+    });
+}
 
 function uid(prefix: string): string {
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
@@ -171,9 +217,8 @@ class ExternalBindingModal extends Modal {
                 };
                 filterConfig.filterHash = FilterMatcher.computeFilterHash(filterConfig);
 
-                await this.service.previewAndAdd(this.folderPath, this.nickname, filterConfig);
+                await this.service.previewAndAdd(this.folderPath, this.nickname, filterConfig, this.onAdded);
                 this.close();
-                this.onAdded?.();
             } catch (error: any) {
                 new Notice(localize("无法添加：{0}", localizeMessage(String(error.message || error))), 7000);
             } finally {
@@ -191,7 +236,7 @@ class BindingPreviewModal extends Modal {
     constructor(
         app: App,
         private preview: BindingPreview,
-        private confirmAdd: () => Promise<void>,
+        private confirmAdd: (progress: BindingProgress) => Promise<void>,
     ) {
         super(app);
     }
@@ -199,6 +244,8 @@ class BindingPreviewModal extends Modal {
     onOpen(): void {
         this.titleEl.setText(localize("首次绑定预览"));
         this.contentEl.createEl("p", { text: localize("发现 {0} 篇 Markdown。", this.preview.markdownCount) });
+        const tree = this.contentEl.createDiv({ cls: "smartmd-binding-tree" });
+        renderPreviewFolder(tree, previewTree(this.preview.rootName, this.preview.paths));
         if (this.preview.filterSummary) {
             this.contentEl.createEl("p", { text: localize("筛选设定：{0}", localizeMessage(this.preview.filterSummary)), cls: "setting-item-description" });
         }
@@ -209,11 +256,39 @@ class BindingPreviewModal extends Modal {
         }
         this.contentEl.createEl("p", { text: localize("首次绑定只从外部导入，不会删除或覆盖任何已有内容。") });
         const actions = this.contentEl.createDiv({ cls: "smartmd-actions" });
-        actions.createEl("button", { text: localize("取消") }).onclick = () => this.close();
+        const cancel = actions.createEl("button", { text: localize("取消") });
+        cancel.onclick = () => this.close();
         const confirm = actions.createEl("button", { text: localize("确认绑定"), cls: "mod-cta" });
+        const status = this.contentEl.createEl("p", { cls: "smartmd-binding-status", attr: { role: "status" } });
+        const progress = this.contentEl.createEl("progress", { cls: "smartmd-binding-progress",
+            attr: { "aria-label": localize("导入进度") } });
+        progress.hidden = true;
         confirm.onclick = async () => {
-            confirm.disabled = true;
-            try { await this.confirmAdd(); this.close(); } finally { confirm.disabled = false; }
+            if (confirm.disabled) return;
+            confirm.disabled = cancel.disabled = true;
+            confirm.setText(localize("正在绑定…"));
+            status.setText(localize("正在重新检查文件清单…"));
+            progress.hidden = true;
+            let paused = false;
+            try {
+                await this.confirmAdd((completed, total) => {
+                    status.setText(localize("正在导入 {0} / {1} 篇文档…", completed, total));
+                    progress.hidden = total === 0;
+                    progress.max = total || 1;
+                    progress.value = completed;
+                });
+                this.close();
+            } catch (error) {
+                paused = error instanceof FirstImportPausedError;
+                const message = localize("绑定未完成：{0}", localizeMessage(error instanceof Error ? error.message : String(error)));
+                status.setText(message);
+                if (!status.isConnected) new Notice(message, 8000);
+            } finally {
+                cancel.disabled = false;
+                confirm.disabled = paused;
+                confirm.setText(localize("确认绑定"));
+                if (paused) cancel.setText(localize("关闭"));
+            }
         };
     }
 
@@ -669,6 +744,8 @@ export class ExternalSyncService {
     private fs: any;
     private path: any;
     private running = new Set<string>();
+    private addingBinding = false;
+    private firstImportTicket?: RunTicket;
     private syncJobs = new Map<string, Promise<void>>();
     private authority = new OperationAuthority();
     private recoveryQueue = Promise.resolve();
@@ -1026,13 +1103,20 @@ export class ExternalSyncService {
         return this.bindings().find((b: any) => b.externalPath === absolute);
     }
 
-    async previewAndAdd(folderPath: string, nickname: string, filterConfig?: ExternalFilterConfig): Promise<void> {
+    async previewAndAdd(folderPath: string, nickname: string, filterConfig?: ExternalFilterConfig, onAdded?: () => void): Promise<void> {
         if (!folderPath) throw new Error("请选择外部文件夹");
         const absolute = await this.validatePath(folderPath);
         filterConfig = await this.resolveRootFolderRules(absolute, filterConfig);
         const files = await this.scanExternal(absolute, filterConfig);
         const display = safeName(nickname || this.path.basename(absolute));
         const target = await this.uniqueTarget(`外部同步文件夹/${display}`);
+        await this.openImportPreview(absolute, display, target, files, filterConfig, onAdded);
+    }
+
+    private async openImportPreview(
+        absolute: string, display: string, target: string, files: ScannedFile[],
+        filterConfig?: ExternalFilterConfig, onAdded?: () => void, existing?: any,
+    ): Promise<void> {
         const conflicts: string[] = [];
         for (const file of files) {
             const targetFile = this.app.vault.getAbstractFileByPath(normalizePath(`${target}/${file.relativePath}`));
@@ -1041,9 +1125,11 @@ export class ExternalSyncService {
         const filterSummary = filterConfig?.mode === "include"
             ? `白名单模式 (规则数: ${(filterConfig.userRules || []).length})`
             : `排除模式 (规则数: ${(filterConfig?.userRules || []).length}，已自动排除构建与IDE项)`;
-        const preview = { markdownCount: files.length, targetPath: target, conflicts, filterSummary };
-        new BindingPreviewModal(this.app, preview, async () => {
-            await this.addBinding(absolute, display, target, files, conflicts, filterConfig);
+        const preview = { rootName: display, paths: files.map(file => file.relativePath),
+            markdownCount: files.length, targetPath: target, conflicts, filterSummary };
+        new BindingPreviewModal(this.app, preview, async progress => {
+            await this.addBinding(absolute, display, target, files, conflicts, filterConfig, progress, existing);
+            onAdded?.();
         }).open();
     }
 
@@ -1054,8 +1140,39 @@ export class ExternalSyncService {
         files: ScannedFile[],
         conflicts: string[],
         filterConfig?: ExternalFilterConfig,
+        progress?: BindingProgress,
+        existing?: any,
     ): Promise<void> {
-        const canonical = await this.validatePath(externalPath);
+        if (this.addingBinding) throw new Error("已有外部文件夹正在绑定，请等待完成");
+        this.addingBinding = true;
+        try {
+            await this.withOrganizerBackground(
+                () => this.importBinding(externalPath, nickname, targetPath, files, conflicts, filterConfig, progress, existing), true);
+        } finally {
+            this.addingBinding = false;
+        }
+    }
+
+    private async importBinding(
+        externalPath: string, nickname: string, targetPath: string, files: ScannedFile[],
+        conflicts: string[], filterConfig?: ExternalFilterConfig, progress?: BindingProgress, existing?: any,
+    ): Promise<void> {
+        const assertResumeScope = () => {
+            if (!existing) return;
+            if (!this.bindings().includes(existing) || !existing.firstImportPending || existing.recoveryInProgress
+                || existing.confirmed !== true || existing.confirmationScope !== `${externalPath}|${targetPath}`
+                || existing.externalPath !== externalPath || existing.targetPath !== targetPath
+                || this.syncJobs.has(existing.id)
+                || FilterMatcher.computeFilterHash(existing.filterConfig) !== FilterMatcher.computeFilterHash(filterConfig)) {
+                throw new Error("首次预览后绑定范围已变化，请重新预览");
+            }
+        };
+        assertResumeScope();
+        if (existing) await this.assertBindingRoot(existing);
+        if (this.bindings().some(binding => binding !== existing && this.pathKey(binding.targetPath) === this.pathKey(targetPath))) {
+            throw new Error("知识库位置已被其他绑定占用，请重新预览");
+        }
+        const canonical = existing ? externalPath : await this.validatePath(externalPath);
         if (this.pathKey(canonical) !== this.pathKey(externalPath)) {
             throw new Error("首次预览后源目录身份变化，请重新预览");
         }
@@ -1074,7 +1191,7 @@ export class ExternalSyncService {
         };
         initialFilterConfig.filterHash = FilterMatcher.computeFilterHash(initialFilterConfig);
 
-        const binding: any = {
+        const binding: any = existing || {
             id: uid("external"),
             nickname,
             externalPath,
@@ -1082,24 +1199,36 @@ export class ExternalSyncService {
             rootDev: rootIdentity.dev,
             rootIno: rootIdentity.ino,
             targetPath,
-            status: conflicts.length ? "conflict" : "active",
+            status: "paused",
             lastSuccessAt: 0,
             lastError: "",
-            pendingCount: 0,
+            pendingCount: files.length,
+            firstImportPending: true,
             fileStates: {},
             conflicts: [],
             recoveryItems: [],
             legacy: false,
             confirmed: true,
-            runAllowed: true,
+            runAllowed: false,
             confirmationScope: `${externalPath}|${targetPath}`,
             filterConfig: initialFilterConfig,
             appliedFilterHash: initialFilterConfig.filterHash,
         };
-        this.bindings().push(binding);
-        await (this.store as any).save();
-        const ticket = this.authority.start(binding);
+        assertResumeScope();
+        this.running.add(binding.id);
+        if (!existing) this.bindings().push(binding);
+        let ticket: RunTicket | undefined;
+        let completed = 0;
         try {
+            await this.store.save();
+            if (!this.bindings().includes(binding) || binding.status === "stopping") {
+                throw new Error("同步文件夹已解除绑定。");
+            }
+            assertResumeScope();
+            this.authority.confirm(binding);
+            const importTicket = this.authority.start(binding);
+            ticket = this.firstImportTicket = importTicket;
+            progress?.(0, files.length);
             for (const item of files) {
                 // Per-file CAS: the source may change after the batch preview.
                 const freshContent = await this.fs.promises.readFile(item.absolutePath, "utf8");
@@ -1111,15 +1240,21 @@ export class ExternalSyncService {
                 if (current instanceof TFile) {
                     const vaultContent = await this.app.vault.cachedRead(current);
                     if (vaultContent !== item.content) {
-                        binding.conflicts.push(await this.makeConflict(binding, item.relativePath, item.content, vaultContent, ticket));
+                        const vaultHash = await digest(vaultContent);
+                        const alreadyRecorded = binding.conflicts.some((conflict: any) =>
+                            conflict.relativePath === item.relativePath && conflict.externalHash === item.hash && conflict.vaultHash === vaultHash);
+                        if (!alreadyRecorded) {
+                            binding.conflicts.push(await this.makeConflict(binding, item.relativePath, item.content, vaultContent, importTicket));
+                        }
+                        progress?.(++completed, files.length);
                         continue;
                     }
                 } else {
-                    await this.stageVaultWrite(binding, item.relativePath, item.content, ticket,
+                    await this.stageVaultWrite(binding, item.relativePath, item.content, importTicket,
                         async () => {
                             const currentText = await this.fs.promises.readFile(item.absolutePath, "utf8");
                             return await digest(currentText) === item.hash;
-                        });
+                        }, true);
                 }
                 binding.fileStates[item.relativePath] = {
                     externalHash: item.hash,
@@ -1130,20 +1265,34 @@ export class ExternalSyncService {
                     vaultSize: (this.app.vault.getAbstractFileByPath(vaultPath) as TFile)?.stat?.size,
                     lastDeepHashAt: Date.now(),
                 };
+                progress?.(++completed, files.length);
             }
+            this.authority.require(importTicket);
+            binding.status = binding.conflicts.length || conflicts.length ? "conflict" : "active";
+            binding.lastSuccessAt = Date.now();
+            binding.lastError = "";
+            binding.pendingCount = 0;
+            binding.firstImportPending = false;
+            await this.store.save();
         } catch (error) {
-            const stopped = this.authority.stop(binding);
-            binding.status = "stopping";
-            await (this.store as any).save();
-            this.authority.finishFinal(ticket);
-            await stopped;
+            const stopping = this.authority.stop(binding);
+            if (ticket) this.authority.finishFinal(ticket);
+            await stopping;
             binding.status = "paused";
-            await (this.store as any).save();
-            throw error;
+            binding.pendingCount = files.length - completed;
+            binding.firstImportPending = true;
+            const reason = error instanceof Error ? error.message : String(error);
+            binding.lastError = localize("首次导入已暂停，已处理 {0} / {1} 篇。{2}。请在外部文件夹中查看此绑定。", completed, files.length, reason);
+            try { await this.store.save(); }
+            catch (saveError) {
+                throw new FirstImportPausedError(localize("已暂停导入，但无法保存状态：{0}", String(saveError)));
+            }
+            throw new FirstImportPausedError(binding.lastError);
+        } finally {
+            if (ticket) this.authority.finishFinal(ticket);
+            this.firstImportTicket = undefined;
+            this.running.delete(binding.id);
         }
-        binding.lastSuccessAt = Date.now();
-        await (this.store as any).save();
-        this.authority.finishFinal(ticket);
         new Notice(localize("已绑定 {0}，首次导入未覆盖或删除任何内容", nickname));
     }
 
@@ -1314,7 +1463,7 @@ export class ExternalSyncService {
     }
 
     async syncBinding(binding: any): Promise<void> {
-        if (this.organizeHold) return;
+        if (binding.firstImportPending || this.organizeHold) return;
         const existing = this.syncJobs.get(binding.id);
         if (existing) return await existing;
         const job = this.withOrganizerBackground(() => this.performSyncBinding(binding));
@@ -1813,7 +1962,7 @@ export class ExternalSyncService {
 
     async resume(id: string): Promise<void> {
         const binding = this.bindings().find((item) => item.id === id);
-        if (!binding) return;
+        if (!binding || this.running.has(binding.id)) return;
         if (binding.recoveryInProgress) {
             new Notice(localize("请在恢复区继续上次未完成的恢复。"));
             return;
@@ -1830,6 +1979,12 @@ export class ExternalSyncService {
         }
         try {
             await this.assertBindingRoot(binding);
+            if (binding.firstImportPending) {
+                const files = await this.scanExternal(binding.externalPath, binding.filterConfig);
+                await this.openImportPreview(binding.externalPath, binding.nickname, binding.targetPath, files,
+                    binding.filterConfig, undefined, binding);
+                return;
+            }
             await this.scanExternal(binding.externalPath, binding.filterConfig, true);
             const completedRoot = await this.fs.promises.stat(binding.externalPath);
             if (!completedRoot.isDirectory()) throw new Error("外部同步根目录不可用");
@@ -2619,12 +2774,14 @@ export class ExternalSyncService {
     private isCurrent(binding: any, ticket: RunTicket): boolean {
         return this.authority.isCurrent(ticket)
             && ticket.state === binding
-            && (this.canRun(binding) || this.recoveryTickets.has(ticket) && this.bindingAuthorized(binding))
+            && (this.canRun(binding)
+                || (this.firstImportTicket === ticket || this.recoveryTickets.has(ticket)) && this.bindingAuthorized(binding))
             && this.knownBindings().includes(binding);
     }
 
     private canRun(binding: any): boolean {
-        return !binding.recoveryInProgress && this.bindingAuthorized(binding);
+        return !binding.recoveryInProgress && !binding.firstImportPending
+            && this.firstImportTicket?.state !== binding && this.bindingAuthorized(binding);
     }
 
     private bindingAuthorized(binding: any): boolean {
@@ -2883,6 +3040,7 @@ export class ExternalSyncService {
         content: string,
         ticket: RunTicket,
         validate: () => Promise<boolean> = async () => true,
+        createOnly = false,
     ): Promise<void> {
         const stagingPath = normalizePath(`.suite-staging/external/${binding.id}/${ticket.id}/${uid("write")}.md`);
         await this.ensureVaultFolder(stagingPath);
@@ -2898,6 +3056,7 @@ export class ExternalSyncService {
             const current = this.app.vault.getAbstractFileByPath(vaultPath);
             let backup: any;
             if (current instanceof TFile) {
+                if (createOnly) throw new ExternalVersionChangedError("首次导入时知识库目标已出现，已保留原文件");
                 // Every overwritten Vault version enters the verified recovery registry.
                 const currentContent = await this.app.vault.read(current);
                 backup = await this.createRecovery(binding, relativePath, currentContent, "vault", true);

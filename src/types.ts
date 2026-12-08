@@ -341,6 +341,7 @@ export interface ExternalFolderBinding {
     runAllowed?: boolean;
     confirmed?: boolean;
     confirmationScope?: string;
+    firstImportPending?: boolean;
     filterConfig?: ExternalFilterConfig;
     appliedFilterHash?: string;
     [key: string]: any;
@@ -552,9 +553,13 @@ export function mergeSettings(raw: Partial<SmartMDSettings> | undefined): SmartM
                         && !!binding.canonicalExternalPath
                         && Number.isFinite(binding.rootDev)
                         && Number.isFinite(binding.rootIno);
-                    const runAllowed = trusted && binding.runAllowed === true;
+                    // Builds before the pending flag could save a partial first import as an active binding.
+                    const firstImportPending = binding.firstImportPending === true
+                        || (binding.firstImportPending === undefined && trusted && binding.lastSuccessAt === 0);
+                    const runAllowed = trusted && binding.runAllowed === true && !firstImportPending;
                     return {
                         ...binding,
+                        firstImportPending,
                         confirmed: trusted,
                         runAllowed,
                         status: runAllowed ? binding.status
