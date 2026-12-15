@@ -1,0 +1,206 @@
+import { localize } from "./localization";
+import { requestUrl } from "obsidian";
+import { SmartMDStore, sha256Text } from "./core";
+import { newId } from "./types";
+import type { AccessKind, KeepLibrary } from "./keep-vault";
+
+const callback = "obsidian://smartmd-library";
+const secret = "note-sync-device";
+const client = "smartmd";
+type Site = KeepLibrary["site"];
+type Token = {
+    access_token: string; refresh_token: string; expires_in: number; expires: number;
+    library_id: string; device_id: string; mode: "sync" | "publish_only"; mode_epoch: string; site: Site;
+};
+
+function encode(bytes: Uint8Array): string {
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function id(value: string): string {
+    if (typeof value !== "string" || !/^[\w-]{1,256}$/.test(value)) throw new Error(localize("SmartKeep 返回的标识无效"));
+    return value;
+}
+
+function base(site: Site) {
+    if (site !== "me" && site !== "cn") throw new Error(localize("未知站点"));
+    return "https://smartkeep." + site + "/api/v1/note-sync";
+}
+
+export class KeepError extends Error {
+    constructor(public status: number, public code: string) {
+        super(status===403 && code==="NOTE_SYNC_TRIAL_REQUIRED" ? localize("当前账号尚未开通此同步方式，请核对登录站点和账号") :
+            status===409 && code==="OVERLAPPING_RELEASE" ? localize("发布范围重叠，请刷新后查看已有分享") : ({
+            401: localize("请重新授权设备"), 403: localize("当前授权不允许此操作"), 404: localize("站点暂未开放该接口或对象已失效"),
+            409: localize("云端状态已改变，请重新核对"), 410: localize("需要重新读取云端快照"),
+            412: localize("版本冲突，已保留两端内容"), 413: localize("超过上传限制"), 429: localize("请求受限，请稍后重试"),
+            507: localize("云端空间不足")
+        } as Record<number,string>)[status] || localize("SmartKeep 请求失败 ") + status + " " + code);
+    }
+}
+
+async function json(url: string, method: string, body?: unknown, headers: Record<string,string> = {}) {
+    const result = await requestUrl({
+        url, method, headers, contentType: "application/json",
+        body: body === undefined ? undefined : JSON.stringify(body), throw: false
+    });
+    if (result.status === 204) return {};
+    if (result.status < 200 || result.status >= 300) {
+        let code = "";
+        try { code = result.json.code || ""; } catch {}
+        throw new KeepError(result.status, code);
+    }
+    return result.json;
+}
+
+export class KeepApi {
+    private pending?: { state: string; verifier: string; site: Site; expires: number };
+    private action?: { state:string; finish:(code?:string)=>void };
+    handleAction(params: Record<string,string>) {
+        if (!this.action || this.action.state !== params.state) return false;
+        this.action.finish(params.error ? undefined : params.action_code);
+        return true;
+    }
+    cancelAction() { this.action?.finish(); }
+
+    private refreshing?: Promise<Token>;
+    constructor(private store: SmartMDStore) {}
+
+    async authorize(site: Site) {
+        const verifier = encode(crypto.getRandomValues(new Uint8Array(48)));
+        const state = encode(crypto.getRandomValues(new Uint8Array(32)));
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+        this.pending = { state, verifier, site, expires: Date.now() + 600000 };
+        const params = new URLSearchParams({
+            client_id: client, redirect_uri: callback, state, code_challenge_method: "S256",
+            code_challenge: encode(new Uint8Array(digest))
+        });
+        window.open(base(site) + "/authorize?" + params, "_blank");
+    }
+
+    private async token(site: Site, body: object): Promise<Token> {
+        const data = await json(base(site) + "/token", "POST", { client_id: client, ...body },
+            { "Idempotency-Key": newId("token") });
+        id(data.library_id);
+        id(data.device_id);
+        id(data.mode_epoch);
+        if (!data.access_token || !data.refresh_token || !(data.expires_in > 0) ||
+            !["sync", "publish_only"].includes(data.mode)) throw new Error(localize("设备授权不完整"));
+        return { ...data, site, expires: Date.now() + data.expires_in * 1000 };
+    }
+
+    async connect(params: Record<string,string>): Promise<KeepLibrary> {
+        const pending = this.pending;
+        if (!pending || pending.state !== params.state || !params.code || Date.now() >= pending.expires)
+            throw new Error(localize("授权已过期，请重新连接"));
+        this.pending = undefined;
+        const token = await this.token(pending.site, {
+            grant_type: "authorization_code", code: params.code,
+            redirect_uri: callback, code_verifier: pending.verifier
+        });
+        const mode = token.mode === "sync" ? "B" : "A";
+        const previous = this.store.settings.local.keep;
+        if (previous?.transition && previous.site === token.site && previous.library === token.library_id &&
+            previous.transition.target === token.mode && previous.epoch !== token.mode_epoch) {
+            await this.store.setSecret(secret,JSON.stringify(token));
+            return {...previous,paused:true,device:token.device_id,
+                transition:{...previous.transition,recoveryEpoch:token.mode_epoch}};
+        }
+        if (previous && (previous.site !== token.site || previous.library !== token.library_id ||
+            previous.mode !== mode)) throw new Error(localize("请使用当前知识库和原模式重新授权"));
+        if (previous && previous.epoch !== token.mode_epoch) {
+            throw new Error(localize("库模式版本已改变，请核对并断开旧设备后重新连接"));
+        }
+        await this.store.setSecret(secret, JSON.stringify(token));
+        return {
+            bindings: [], releases: [], pendingKeys: {}, moves: {}, deleted: [], ...previous,
+            mode, site: token.site, device: token.device_id, library: token.library_id,
+            epoch: token.mode_epoch, cursor: "", paused: true
+        };
+    }
+
+    async disconnect() {
+        this.pending = undefined;
+        await this.store.setSecret(secret, "");
+    }
+
+    async call(state: KeepLibrary, path: string, method = "GET", body?: unknown, revision?: string,
+               action?: string, key?: string, preparation?: string, beforeSend?:()=>Promise<void>): Promise<any> {
+        let token: Token = JSON.parse(this.store.getSecret(secret) || "null");
+        const pending = state.transition;
+        const recovery = pending?.recoveryEpoch;
+        if (pending && recovery && (method !== "GET" || path !== "/operations/" +
+            (pending.operation ? id(pending.operation) : "by-request-key/"+id(pending.key)))) throw new Error(localize("仅可核对迁移回执"));
+        const valid = (t: Token) => t && t.site === state.site && t.library_id === state.library &&
+            t.device_id === state.device && t.mode_epoch === (recovery || state.epoch) &&
+            t.mode === (recovery ? pending!.target : state.mode === "B" ? "sync" : "publish_only");
+        if (!valid(token)) throw new Error(localize("请重新授权当前库"));
+        if (token.expires <= Date.now() + 30000) {
+            this.refreshing ||= this.token(state.site, {
+                grant_type: "refresh_token", refresh_token: token.refresh_token
+            }).finally(() => { this.refreshing = undefined; });
+            token = await this.refreshing;
+            if (!valid(token) || this.store.settings.local.keep !== state) throw new Error(localize("库授权已改变"));
+            await this.store.setSecret(secret, JSON.stringify(token));
+        }
+        if (this.store.settings.local.keep !== state) throw new Error(localize("库已切换"));
+        const headers: Record<string,string> = {
+            Authorization: "Bearer " + token.access_token, "X-Mode-Epoch": recovery || state.epoch
+        };
+        if (method !== "GET") headers["Idempotency-Key"] = key || newId("request");
+        if (revision) headers["If-Match"] = revision;
+        if (preparation) headers["X-Publish-Preparation"] = id(preparation);
+        if (action) headers["X-Action-Token"] = action;
+        if (beforeSend) {
+            await beforeSend();
+            if (!valid(token) || this.store.settings.local.keep!==state) throw new Error(localize("库授权已改变"));
+        }
+        return json(base(state.site) + "/libraries/" + id(state.library) + path, method, body, headers);
+    }
+
+    async receipt(state:KeepLibrary, key:string, action:"publish"|"access"|"unpublish"|"mode_transition", digest?:string) {
+        const path = "/operations/by-request-key/"+id(key);
+        let result;
+        try {
+            result = await this.call(state,path);
+        } catch (error) {
+            if (!(error instanceof KeepError) || error.status !== 404 || error.code !== "OPERATION_NOT_FOUND" ||
+                !digest || state.transition?.recoveryEpoch) throw error;
+            result = await this.call(state,path+"/seal","POST",{action,request_digest:digest});
+        }
+        if (result.request_key !== key || (action !== "mode_transition" && result.mode_epoch !== state.epoch) ||
+            (result.state === "abandoned" && result.mode_epoch !== state.epoch))
+            throw new Error(localize("操作回执与请求不匹配"));
+        return result;
+    }
+
+    async explicit(state: KeepLibrary, action: string, target: object, path: string, body: object, key?: string, beforeSend?:()=>Promise<void>, access?:AccessKind) {
+        if (this.action) throw new Error(localize("已有操作正在授权"));
+        const verifier = encode(crypto.getRandomValues(new Uint8Array(48)));
+        const nonce = encode(crypto.getRandomValues(new Uint8Array(32)));
+        const bytes = JSON.stringify(body);
+        const permit = await this.call(state, "/actions/authorize", "POST", {
+            action, target, access_kind:access, method:"POST", path:new URL(base(state.site)).pathname + "/libraries/" + id(state.library) + path,
+            request_digest: await sha256Text(bytes), redirect_uri:callback, state:nonce,
+            code_challenge_method:"S256", code_challenge:encode(new Uint8Array(
+                await crypto.subtle.digest("SHA-256",new TextEncoder().encode(verifier))))
+        });
+        const url = base(state.site) + "/libraries/" + id(state.library) + "/actions/authorize/" + id(permit.authorization_id);
+        if (permit.authorize_url !== url || !(permit.expires_in > 0)) throw new KeepError(403,"invalid_confirmation");
+        const code = await new Promise<string>((resolve,reject) => {
+            const timer = window.setTimeout(() => this.cancelAction(), Math.min(600,permit.expires_in)*1000);
+            this.action = {state:nonce, finish: value => {
+                window.clearTimeout(timer);
+                this.action = undefined;
+                if (value) resolve(value);
+                else reject(new KeepError(403,"cancelled"));
+            }};
+            try { window.open(url,"_blank"); } catch { this.cancelAction(); }
+        });
+        const proof = await this.call(state,"/actions/token","POST",{
+            authorization_id:permit.authorization_id, action_code:code, code_verifier:verifier, redirect_uri:callback
+        });
+        if (!proof.action_token || !(proof.expires_in > 0)) throw new KeepError(403,"missing_confirmation");
+        return this.call(state, path, "POST", JSON.parse(bytes), undefined, proof.action_token, key, undefined, beforeSend);
+    }
+}

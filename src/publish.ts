@@ -2,6 +2,7 @@ import { localize, localizeMessage } from "./localization";
 import {
     App,
     Modal,
+    MarkdownView,
     Notice,
     requestUrl,
     Setting,
@@ -91,7 +92,8 @@ export class ConfirmModal extends Modal {
     onOpen(): void {
         this.modalEl.addClass("smartmd-modal-dialog");
         this.titleEl.setText(localizeMessage(this.titleText));
-        this.contentEl.createEl("p", { text: localizeMessage(this.bodyText), cls: "smartkeep-modal-subdesc" });
+        const body = this.contentEl.createEl("p", { text: this.bodyText.includes("\n") ? this.bodyText : localizeMessage(this.bodyText), cls: "smartkeep-modal-subdesc" });
+        if (this.bodyText.includes("\n")) body.addClass("smartmd-preview-list");
         const actions = this.contentEl.createDiv({ cls: "smartmd-modal-actions" });
         const cancel = actions.createEl("button", { text: localize("取消"), attr: { type: "button" } });
         const ok = actions.createEl("button", { text: localizeMessage(this.confirmText), cls: "mod-cta", attr: { type: "button" } });
@@ -582,7 +584,7 @@ export class PublishService {
         return { revision, persisted: this.persistAiPending() };
     }
 
-    async clearAiPending(filePath: string, revision: symbol): Promise<boolean> {
+    async clearAiPending(filePath: string, revision: symbol | null): Promise<boolean> {
         const norm = normalize(filePath);
         if (this.pendingAiApprovalPaths.get(norm) !== revision) return false;
         this.pendingAiApprovalPaths.delete(norm);
@@ -595,6 +597,34 @@ export class PublishService {
             if (local) local.pendingAiApprovalPaths = this.getAiPendingPaths();
             return false;
         }
+    }
+
+    async confirmAiDraft(path:string, ask:(description:string)=>Promise<boolean>) {
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (!(file instanceof TFile) || !this.isAiPending(path)) throw new Error("请刷新待确认稿");
+        const generation = this.pendingAiApprovalPaths.get(normalize(path));
+        const state = this.store.settings.local.keep;
+        const body = await this.app.vault.read(file);
+        const check = ()=>{
+            if (generation!==this.pendingAiApprovalPaths.get(normalize(path)) || state!==this.store.settings.local.keep || file.path!==path ||
+                this.app.vault.getAbstractFileByPath(path)!==file || !this.isAiPending(path))
+                throw new Error("稿件或知识库已变化，请重新核对");
+            for (const {view} of this.app.workspace.getLeavesOfType("markdown"))
+                if (view instanceof MarkdownView && view.file===file && view.editor.getValue()!==body)
+                    throw new Error("请先保存编辑中的笔记");
+        };
+        check();
+        if (!await ask("确认后将恢复这篇笔记的同步。如在已有分享范围内，读者也会看到更新。\n\n"+path+"\n\n"+body)) return false;
+        check();
+        await this.app.vault.process(file,current=>{
+            check();
+            if (current!==body) throw new Error("正文已变化，请重新核对");
+            return current;
+        });
+        check();
+        if (await this.app.vault.read(file)!==body) throw new Error("正文已变化，请重新核对");
+        check();
+        return this.clearAiPending(path,generation!);
     }
 
     getAiPendingPaths(): string[] {
@@ -649,7 +679,7 @@ export class PublishService {
     }
 
     lockOrganizerWrites(): () => void {
-        if (this.creating || this.resuming || this.reconciliationJob || this.updateJobs.size ||
+        if (this.organizeHold || this.creating || this.resuming || this.reconciliationJob || this.updateJobs.size ||
             this.activePreviews.size || this.spaces().some(space => this.isBusy(space))) {
             throw new Error("正在处理云端发布，请稍后整理。");
         }
@@ -658,6 +688,11 @@ export class PublishService {
             this.organizeHold = false;
             this.checkContinuousSync();
         };
+    }
+
+    private libraryOwnsVault(): boolean {
+        const state = this.store.settings.local.keep;
+        return this.store.switchingKeep || state?.mode === "B" || !!state?.transition;
     }
 
     private publishWritesPaused(): boolean {
@@ -691,7 +726,7 @@ export class PublishService {
 
     private hasRunPermission(space: PublishedSpace, checkRoot = true): boolean {
         const local = (this.store as any).settings.local;
-        if (!this.auth.isSignedIn()) return false;
+        if (this.libraryOwnsVault() || !this.auth.isSignedIn()) return false;
         return (space.publishRegion ?? "cn") === this.auth.activeRegion()
             && this.authority.canRun(space as PublishedSpace & RunState)
             && (space as any).confirmationScope === `${space.scope.type}:${space.scope.path}`
@@ -748,7 +783,7 @@ export class PublishService {
     }
 
     canConfirm(space: PublishedSpace): boolean {
-        return !this.publishWritesPaused() && this.accountSpaces().includes(space)
+        return !this.libraryOwnsVault() && !this.publishWritesPaused() && this.accountSpaces().includes(space)
             && space.scopeKnown !== false && space.reconciliationStatus !== "remote_withdrawn";
     }
 
@@ -766,8 +801,15 @@ export class PublishService {
     }
 
     async pauseLegacySpaces(): Promise<void> {
-        for (const space of this.spaces()) {
-            if ((space as any).confirmed !== true || !Number(space.cloudVersion || 0)) {
+        if (this.libraryOwnsVault()) {
+            // Preserve lost receipts for withdrawal, never their pre-sync approval.
+            const pending = (this.store.settings.local as any).pendingPublishCreates || {};
+            for (const item of Object.values(pending)) {
+                if (item && typeof item === "object") delete (item as RunState & { confirmationVault?: string }).confirmationVault;
+            }
+        }
+        for (const space of this.allSpaces()) {
+            if (this.libraryOwnsVault() || (space as any).confirmed !== true || !Number(space.cloudVersion || 0)) {
                 await this.authority.isolate(space as PublishedSpace & RunState);
                 space.operationStatus = "needs_confirmation";
                 space.reconciliationStatus = "pending_confirmation";
@@ -1226,7 +1268,7 @@ export class PublishService {
 
     private async startPublish(scope: PublishScope): Promise<void> {
         if (!this.auth.isSignedIn()) return void new Notice(localize("请先登录 SmartKeep 账号，再开始发布"));
-        if (this.publishWritesPaused()) return void new Notice(localize("发布服务正在初始化或退出，请稍后再试"));
+        if ((this.libraryOwnsVault() || this.publishWritesPaused())) return void new Notice(localize("发布服务正在初始化或退出，请稍后再试"));
         if (scope.type === "folder" && this.folderVaultIdentity()) {
             const guard = this.sessionGuard();
             const folderContext = this.folderContext();
@@ -1312,7 +1354,7 @@ export class PublishService {
         preview: PublishPreview,
         options: { title: string; access: "public" | "password"; password: string },
     ): Promise<void> {
-        if (this.publishWritesPaused()) throw new Error("发布服务正在初始化或退出，请稍后再试");
+        if ((this.libraryOwnsVault() || this.publishWritesPaused())) throw new Error("发布服务正在初始化或退出，请稍后再试");
         if (this.publishedLink(preview.scope.path)) throw new Error("此范围已属于已有发布空间，请在管理中确认更新，不要重复创建。");
         if (this.hasBlockingFailure()) throw new Error("发布状态尚未恢复，请先重新对账");
         if (this.creating) throw new Error("已有发布任务正在执行，请稍后再试");
@@ -1322,7 +1364,7 @@ export class PublishService {
         const session = this.sessionGuard();
         const folderScopeKey = folderVault && preview.scope.type === "folder"
             ? await this.folderScopeKey(folderVault, preview.scope.path) : undefined;
-        if (!session() || folderVault !== this.folderVaultIdentity() || this.publishWritesPaused()) {
+        if (!session() || folderVault !== this.folderVaultIdentity() || (this.libraryOwnsVault() || this.publishWritesPaused())) {
             throw new Error(localize("发布登录已变化，请重新开始操作"));
         }
         if (this.creating) throw new Error("已有发布任务正在执行，请稍后再试");
@@ -2127,7 +2169,7 @@ export class PublishService {
                 continue;
             }
             let space = this.spaces().find((entry) => entry.id === remote.id);
-            const approvedHere = item.confirmationVault === this.publicationVaultId();
+            const approvedHere = !this.libraryOwnsVault() && item.confirmationVault === this.publicationVaultId();
             if (!space) space = {
                 publishRegion: region,
                 id: remote.id,

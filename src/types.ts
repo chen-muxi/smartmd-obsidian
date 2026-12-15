@@ -348,6 +348,9 @@ export interface ExternalFolderBinding {
 }
 
 export interface LocalSmartMDState {
+    keep?: import("./keep-vault").KeepLibrary;
+    keepRecoveries?: import("./keep-vault").KeepRecovery[];
+    pendingAiApprovalPaths?: string[];
     interfaceLanguage: "en" | "zh-CN";
     smartkeepAccountName: string;
     smartkeepAccountId: string;

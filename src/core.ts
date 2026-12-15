@@ -45,6 +45,7 @@ export interface MicrosoftDeviceCodeChallenge {
 }
 
 export class SmartMDStore {
+    switchingKeep = false;
     settings: SmartMDSettings = mergeSettings(undefined);
     private listeners = new Set<() => void>();
     private secretCache = new Map<string, string>();

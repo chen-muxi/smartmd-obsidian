@@ -1120,3 +1120,5 @@
 .smartmd-binding-status { overflow-wrap: anywhere; }
 .smartmd-binding-status:empty { display: none; }
 .smartmd-binding-progress { width: 100%; }
+
+.smartmd-preview-list { white-space: pre-wrap; max-height: 50vh; overflow-y: auto; }

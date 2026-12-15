@@ -2569,7 +2569,13 @@ export class OneDriveSyncService {
             : "";
     }
 
+    private keepOwnsLibrary(): boolean {
+        const s = this.store.settings.local.keep;
+        return !!this.store.switchingKeep || s?.mode==="B" || !!s?.transition;
+    }
+
     canRun(): boolean {
+        if (this.keepOwnsLibrary()) return false;
         if (this.identicalRegistrationBlocked()) return false;
         const settings = this.settings();
         const local = (this.store as any).settings.local;
@@ -2581,10 +2587,12 @@ export class OneDriveSyncService {
     }
 
     canStartManualSync(): boolean {
+        if (this.keepOwnsLibrary()) return false;
         return !this.settings().firstSyncCompleted || this.canRun() || this.canResumeManualSync();
     }
 
     private canResumeManualSync(): boolean {
+        if (this.keepOwnsLibrary()) return false;
         const settings = this.settings();
         const accountId = this.store.settings.local.microsoftAccountId;
         const uploads = settings.pendingUploadOperations;
@@ -2665,6 +2673,7 @@ export class OneDriveSyncService {
     }
 
     async manualSync(): Promise<boolean> {
+        if (this.keepOwnsLibrary()) { new Notice(localize("当前库已连接 SmartKeep。请先断开本机，再启用 OneDrive。")); return false; }
         return await this.runUnifiedOperation(() => this.performManualSync());
     }
 
@@ -3042,6 +3051,7 @@ export class OneDriveSyncService {
     }
 
     async requestSync(): Promise<boolean> {
+        if (this.keepOwnsLibrary()) return false;
         const s = this.settings();
         // Scheduled, save and follow-up triggers must not run after the user
         // switches back to manual, even if a timer was already queued.
@@ -3248,6 +3258,7 @@ export class OneDriveSyncService {
     }
 
     async enableAutoSync(): Promise<void> {
+        if (this.keepOwnsLibrary()) { new Notice(localize("当前库已连接 SmartKeep。请先断开本机，再启用 OneDrive。")); return ; }
         const settings = this.settings();
         if (!settings.firstSyncCompleted) throw new Error("首次手动同步成功后才能启用自动同步。");
         if (this.isBusy()) {
