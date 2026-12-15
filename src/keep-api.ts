@@ -54,7 +54,7 @@ async function json(url: string, method: string, body?: unknown, headers: Record
 }
 
 export class KeepApi {
-    private pending?: { state: string; verifier: string; site: Site; expires: number };
+    private pending?: { url: string; state: string; verifier: string; site: Site; expires: number };
     private action?: { state:string; finish:(code?:string)=>void };
     handleAction(params: Record<string,string>) {
         if (!this.action || this.action.state !== params.state) return false;
@@ -76,6 +76,10 @@ export class KeepApi {
 
     private expiration?: number;
 
+    get authorizationUrl() {
+        return this.pendingSite ? this.pending?.url : undefined;
+    }
+
     cancelAuthorization() {
         window.clearTimeout(this.expiration);
         this.pending = undefined;
@@ -93,13 +97,14 @@ export class KeepApi {
             this.cancelAuthorization();
             expired?.();
         },600000);
-        this.pending = { state, verifier, site, expires: Date.now() + 600000 };
         const params = new URLSearchParams({
             client_id: client, redirect_uri: callback, state, code_challenge_method: "S256",
             code_challenge: encode(new Uint8Array(digest))
         });
-        try { window.open(base(site) + "/authorize?" + params, "_blank"); }
-        catch (e) { this.cancelAuthorization(); throw e; }
+        const url = base(site) + "/authorize?" + params;
+        this.pending = { url, state, verifier, site, expires: Date.now() + 600000 };
+        try { window.open(url, "_blank"); }
+        catch { /* The waiting screen still offers the same one-time URL. */ }
     }
 
     private async token(site: Site, body: object): Promise<Token> {

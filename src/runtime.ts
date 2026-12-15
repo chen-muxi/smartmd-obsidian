@@ -12,6 +12,7 @@ import {
     Plugin,
     PluginSettingTab,
     Setting,
+    setIcon,
     setTooltip,
     TFile,
     TFolder,
@@ -284,7 +285,11 @@ export class SmartMDRuntime {
         this.keep = new KeepSync(this.app, this.store, path => this.publish.isAiPending(path),
             async path => this.external ? this.external.protectRemoteDelete(path) : false,
             () => this.oneDrive.isBusy() || this.oneDrive.settings().runAllowed === true,
-            () => { this.updateStatusBarLanguage(); this.settingsTab?.refreshKeepView(); },
+            () => {
+                this.updateStatusBarLanguage();
+                this.settingsTab?.refreshKeepView();
+                if (this.feedbackIndicatorsActive) this.renderFeedbackDots();
+            },
             ()=>this.oneDrive.isBusy(),
             () => { this.updateStatusBarLanguage(); this.settingsTab?.refreshKeepProgress(); });
         this.updateStatusBarLanguage();
@@ -312,6 +317,8 @@ export class SmartMDRuntime {
                 }
                 this.keep.connectionChanged();
                 this.openSettingsTab("publish");
+                if (this.keep.firstSync && this.keep.state?.paused)
+                    new Notice(localize("已连接 SmartKeep。请点「预览并启用」，确认前不会上传笔记。"));
             } catch (error) {
                 this.updateStatusBarLanguage();
                 this.settingsTab?.refreshKeepView();
@@ -469,7 +476,7 @@ export class SmartMDRuntime {
                 const key = state.bindings.find(b=>!b.removed && (state.moves[b.key] || b.path)===file.path)?.key;
                 const count = key && state.feedbackCounts?.["note:"+key];
                 if (file instanceof TFile) menu.addItem(item => item.setTitle(count ? localize("查看读者意见（")+count+localize(" 条待处理）") : localize("查看读者意见")).setIcon("message-square")
-                    .onClick(() => void this.libraryControls.feedback(file.path).catch(report)));
+                    .onClick(() => void this.libraryControls.feedback(file.path,undefined,undefined,state,key).catch(report)));
                 return;
             }
             if (!this.keep.state &&
@@ -554,21 +561,48 @@ export class SmartMDRuntime {
             if (!rows.has(row)) rows.set(row, row.getAttribute("data-path") || "");
         }
         const activeDots = new Set<HTMLElement>();
+        const state = this.keep?.retired ? undefined : this.keep?.state;
+        const unavailable = new Set([...(state?.deleted ?? []), ...(state?.movedOut ?? [])]);
+        const notes = new Map((state?.bindings ?? []).filter(b=>b.kind==="note" && !b.removed && !unavailable.has(b.key))
+            .map(b=>[state!.moves[b.key] || b.path,b]));
+        const direct = new Set<string>(), folders = new Set<string>();
+        let entire = false;
+        for (const range of state?.releases ?? []) {
+            if (range.paused) continue;
+            if (range.kind==="vault") entire = true;
+            else (range.kind==="note" ? direct : folders).add(range.path);
+        }
+        const inherited = (path:string)=>{
+            if (entire) return true;
+            for (let i=path.lastIndexOf("/");i>0;i=path.lastIndexOf("/",i-1))
+                if (folders.has(path.slice(0,i))) return true;
+            return false;
+        };
         for (const [row, path] of rows) {
             const file = this.app.vault.getAbstractFileByPath(path);
-            const pending = file instanceof TFile && file.extension.toLowerCase() === "md" && Number(this.publish.feedbackForPath(path)?.open || 0) > 0;
-            const existing = row.querySelector<HTMLElement>(".smartmd-feedback-dot");
-            if (!pending) { existing?.remove(); continue; }
-            if (existing) { activeDots.add(existing); continue; }
+            const markdown = file instanceof TFile && file.extension.toLowerCase()==="md";
+            const note = markdown && notes.get(path);
+            const count = note && state?.feedbackCounts?.["note:"+note.key];
+            const label = note && !state?.moves[note.key] && (direct.has(path) ? localize("已独立分享")
+                : inherited(path) ? localize("已随上级范围分享") : "");
             const title = row.querySelector(".nav-file-title-content");
-            if (!title) continue;
-            const dot = row.ownerDocument.createElement("span");
-            dot.className = "smartmd-feedback-dot";
-            dot.setAttribute("role", "img");
-            dot.setAttribute("aria-label", "有待处理的读者反馈");
-            dot.title = localize("有待处理的读者反馈");
-            title.parentElement?.insertBefore(dot, title);
-            activeDots.add(dot);
+            const mark = (cls:string, hint:string, icon?:string)=>{
+                let badge = row.querySelector<HTMLElement>("."+cls);
+                if (!hint || !title) { badge?.remove(); return; }
+                if (!badge) {
+                    badge = row.ownerDocument.createElement("span");
+                    badge.className = cls;
+                    badge.setAttribute("role","img");
+                    if (icon) setIcon(badge,icon);
+                    title.parentElement?.insertBefore(badge,title);
+                }
+                badge.setAttribute("aria-label",hint);
+                badge.title = hint;
+                activeDots.add(badge);
+            };
+            mark("smartmd-keep-shared",label || "","link");
+            mark("smartmd-feedback-dot",count ? localize("SmartKeep 有 {0} 条读者意见待处理",count)
+                : markdown && Number(this.publish.feedbackForPath(path)?.open || 0)>0 ? localize("有待处理的读者反馈") : "");
         }
         // Includes detached rows in collapsed folders and secondary explorer leaves.
         for (const dot of this.feedbackDots) if (!activeDots.has(dot)) dot.remove();

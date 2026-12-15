@@ -37,6 +37,11 @@ export class KeepSync {
 
     private queued = false;
     private incomplete = false;
+    private scan?: { state: KeepLibrary; items: Item[]; skipped: string[] };
+
+    lastScan(s: KeepLibrary) {
+        return this.scan?.state === s ? this.scan : undefined;
+    }
     private failed = false;
     get canRetry() { return this.failed && !this.busy; }
     private phase = "";
@@ -75,7 +80,10 @@ export class KeepSync {
         return this.incomplete ? this.status : "";
     }
 
+    notifyView() { this.changed(); }
+
     connectionChanged() {
+        this.scan = undefined;
         this.status = "";
         this.checked = this.queued = this.incomplete = this.failed = false;
         this.changed();
@@ -154,6 +162,12 @@ export class KeepSync {
             throw new Error(localize("该站点尚未开放笔记同步和发布，本地文件未上传"));
         if (lib.mode_epoch !== s.epoch || lib.library_id !== s.library ||
             lib.mode !== (s.mode === "B" ? "sync" : "publish_only")) throw new Error("库已变更，请重新授权");
+        const usage = lib.usage;
+        if (usage && Number.isSafeInteger(usage.used_bytes) && usage.used_bytes >= 0 &&
+            Number.isSafeInteger(usage.limit_bytes) && usage.limit_bytes > 0 &&
+            Number.isSafeInteger(usage.reserved_bytes ?? 0) && (usage.reserved_bytes ?? 0) >= 0) {
+            s.usage = {used_bytes:usage.used_bytes, limit_bytes:usage.limit_bytes, reserved_bytes:usage.reserved_bytes ?? 0};
+        }
         return lib;
     }
 
@@ -604,6 +618,7 @@ export class KeepSync {
             throw new Error("读者意见响应异常");
         (s.feedbackCounts ||= {})["note:"+key] = page.open;
         await this.store.save();
+        this.changed();
         return page;
     }
 
@@ -861,7 +876,8 @@ export class KeepSync {
             const usage = page.usage;
             s.usage = usage;
             if (page.items.some((v: any) => v.status === "blocked") ||
-                usage.used_bytes + usage.reserved_bytes + usage.estimated_additional_bytes > usage.limit_bytes) {
+                (usage.estimated_additional_bytes > 0 &&
+                    usage.used_bytes + (usage.reserved_bytes ?? 0) + usage.estimated_additional_bytes > usage.limit_bytes)) {
                 throw new Error(localize("空间或文件超出限制。请检查可用容量和附件大小后重试。"));
             }
         }
@@ -1121,6 +1137,7 @@ export class KeepSync {
                 const initial = await inventory(this.app, s, s.mode === "B" ? [vaultScope] : [], this.held);
                 let summary = localize("当前库 ") + this.app.vault.getName() + " · smartkeep." + s.site;
                 if (s.mode === "B") {
+                    this.scan = {state:s, items:initial.items, skipped:initial.skipped};
                     const bytes = initial.items.reduce((total, item) => total + item.bytes, 0);
                     const first = this.firstSync;
                     const remote:CloudItem[] = [];
@@ -1168,6 +1185,7 @@ export class KeepSync {
             this.reportPhase(localize("检查本地文件"));
             const { items, skipped } = await inventory(this.app, s, publish && s.mode === "A" ? [publish] : scopes, this.held, publish);
             await this.store.save();
+            if (s.mode === "B") this.scan = {state:s, items, skipped};
             const verifyPublication = async()=>{
                 if (!publish || s.mode!=="A") return;
                 const generation = this.generation;

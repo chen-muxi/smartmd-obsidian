@@ -2,7 +2,7 @@ import { localize } from "./localization";
 import { App, Modal, Notice, Setting, setIcon } from "obsidian";
 import { ConfirmModal, PublishService } from "./publish";
 import { KeepSync } from "./keep-sync";
-import { AccessKind, PublishRange, Scope, contains } from "./keep-vault";
+import { allowedPath, KeepLibrary, AccessKind, PublishRange, Scope, contains } from "./keep-vault";
 import { id } from "./keep-api";
 
 export function report(error: unknown) {
@@ -56,12 +56,21 @@ export class LibraryControls {
         new Notice(localize("已")+action);
     }
 
-    async feedback(path: string, before?: number, archive?: string) {
+    async feedback(path: string, before?: number, archive?: string,
+                   expected = this.sync.state, key?: string) {
         const s = this.sync.state;
-        const note = s?.bindings.find(b => !b.removed && b.path === path);
-        if (!s || (!note && !archive)) throw new Error(localize("请先同步或发布这篇笔记"));
+        if (!s || s !== expected) throw new Error(localize("请先刷新分享状态"));
+        const current = () => s.bindings.find(b => !b.removed && b.kind==="note" &&
+            !s.deleted.includes(b.key) && !s.movedOut?.includes(b.key) &&
+            (key ? b.key===key : (s.moves[b.key] || b.path)===path));
+        const note = archive ? undefined : current();
+        if (!note && !archive) throw new Error(localize("请先同步或发布这篇笔记"));
+        key = note?.key;
         const page = archive ? await this.sync.api.call(s,"/releases/"+id(archive)+"/feedback/archive"+
             (before ? "?before="+encodeURIComponent(before) : "")) : await this.sync.feedback(s,note!.key,before);
+        const bound = current();
+        if (s !== this.sync.state || (!archive && !bound)) throw new Error(localize("请先刷新分享状态"));
+        if (!archive && bound) path = s.moves[bound.key] || bound.path;
         const modal = new Modal(this.app);
         modal.titleEl.setText(archive ? localize("历史意见 · 只读") : localize("读者意见 · ") + page.open + localize(" 条待处理"));
         if (!page.items.length) modal.contentEl.createEl("p", { text: localize("还没有读者意见") });
@@ -93,15 +102,16 @@ export class LibraryControls {
             const row = new Setting(modal.contentEl).setName(item.body).setDesc(detail);
             if (!archive && !item.resolved) row.addButton(button => button.setButtonText(localize("标记已解决")).onClick(async () => {
                 try {
+                    if (s !== this.sync.state || !current()) throw new Error(localize("请先刷新分享状态"));
                     await this.sync.resolveFeedback(s,note!.key,item);
                     modal.close();
-                    await this.feedback(path, before);
+                    await this.feedback(path, before, undefined, s, key);
                 } catch (error) { report(error); }
             }));
         }
         if (page.next_before) modal.contentEl.createEl("button", { text: localize("下一页") }).onclick = () => {
             modal.close();
-            void this.feedback(path, page.next_before, archive).catch(report);
+            void this.feedback(path, page.next_before, archive, s, key).catch(report);
         };
         modal.open();
     }
@@ -126,7 +136,55 @@ export class LibraryControls {
         this.sync.busy = true;
         try {
             await this.sync.withdraw(s,range);
-        } finally { this.sync.busy = false; }
+        } finally { this.sync.busy = false; this.sync.notifyView(); }
+    }
+
+    private showScan(s: KeepLibrary) {
+        const scan = this.sync.lastScan(s);
+        if (!scan) return;
+        const modal = new Modal(this.app);
+        modal.titleEl.setText(localize("上次文件检查"));
+        const byKey = new Map(s.bindings.filter(b=>!b.removed).map(b=>[b.key,b]));
+        const pending = new Set([...s.deleted,...(s.deferred || []),...(s.movedOut || [])]);
+        const conflicts = new Set(s.conflicts);
+        const rows = new Map<string,string>();
+        const matched: string[] = [];
+        for (const path of scan.skipped) {
+            rows.set(path, localize(!allowedPath(path) ? "路径或名称不支持" :
+                path.toLowerCase().endsWith(".md") ? "AI 改稿待确认" : "附件格式不支持"));
+        }
+        for (const item of scan.items) {
+            if (item.kind==="folder") continue;
+            const b = byKey.get(item.key);
+            if (conflicts.has(item.key)) rows.set(item.path,localize("需要对比版本"));
+            else if (pending.has(item.key) || s.moves[item.key]) rows.set(item.path,localize("变更待核对"));
+            else if (b && b.path===item.path && b.hash===item.hash) matched.push(item.path);
+            else rows.set(item.path,localize("尚未确认上传"));
+        }
+        for (const key of pending) {
+            const b = byKey.get(key);
+            if (b) rows.set(s.moves[key] || b.path,localize("变更待核对"));
+        }
+        modal.contentEl.createEl("p",{text:localize("按上次检查的本地文件与同步记录对比。之后的改动请重新同步。")});
+        const input = modal.contentEl.createEl("input",{type:"search",placeholder:localize("搜索路径")});
+        const list = modal.contentEl.createDiv();
+        let limit = 50;
+        const render = () => {
+            list.empty();
+            const query = input.value.trim().toLowerCase();
+            let count = 0;
+            const add = (path:string,reason:string)=>{
+                if (path.toLowerCase().includes(query) && ++count<=limit)
+                    new Setting(list).setName(path).setDesc(reason);
+            };
+            rows.forEach((reason,path)=>add(path,reason));
+            matched.forEach(path=>add(path,localize("与同步记录一致")));
+            if (count>limit) list.createEl("button",{text:localize("显示更多")}).onclick = ()=>{limit+=50;render();};
+            if (!count) list.createEl("p",{text:localize("没有匹配的文件")});
+        };
+        input.oninput = ()=>{limit=50;render();};
+        render();
+        modal.open();
     }
 
     render(container: HTMLElement, refresh: () => void) {
@@ -155,7 +213,23 @@ export class LibraryControls {
         const waiting = sync.api.pendingSite;
         if (waiting) {
             new Setting(container).setName(localize("等待浏览器授权") + " · smartkeep." + waiting)
-                .setDesc(localize("在浏览器中选择知识库并允许连接，然后返回 Obsidian。浏览器未打开时，取消等待后再试。"))
+                .setDesc(localize("在浏览器中选择知识库并允许连接，提示时打开 Obsidian。未弹出浏览器可复制链接到本机浏览器。请勿转发。"))
+                .addButton(b=>b.setButtonText(localize("复制授权链接")).onClick(async()=>{
+                    const url = sync.api.authorizationUrl;
+                    if (!url) return;
+                    try {
+                        await container.ownerDocument.defaultView!.navigator.clipboard.writeText(url);
+                        new Notice(localize("授权链接已复制"));
+                    } catch {
+                        if (url !== sync.api.authorizationUrl) return;
+                        const field = container.querySelector<HTMLInputElement>(".smartmd-auth-url") ??
+                            container.createEl("input",{cls:"smartmd-auth-url",attr:{"aria-label":localize("复制授权链接")}});
+                        field.readOnly = true;
+                        field.value = url;
+                        field.focus();
+                        field.select();
+                    }
+                }))
                 .addButton(b=>b.setButtonText(localize("取消等待")).onClick(()=>{
                     sync.api.cancelAuthorization();
                     refresh();
@@ -200,18 +274,27 @@ export class LibraryControls {
             if (s.paused && !s.publication) info.addButton(b=>b.setButtonText(localize("仅刷新分享"))
                 .setDisabled(sync.busy).onClick(action(()=>sync.refreshSharing())));
             if (!s.paused) info.addButton(b => b.setButtonText(localize("暂停")).setDisabled(sync.busy).onClick(action(() => sync.pause())));
+            const scan = sync.lastScan(s);
+            if (scan) {
+                const count = scan.items.filter(item=>item.kind!=="folder").length;
+                new Setting(container).setName(localize("上次文件检查"))
+                    .setDesc(localize("扫描 {0} 个文件，跳过 {1} 个。",count+scan.skipped.length,scan.skipped.length))
+                    .addButton(b=>b.setButtonText(localize("查看明细")).onClick(()=>this.showScan(s)));
+            }
             if (s.usage && s.usage.limit_bytes > 0) {
                 const size = (bytes:number) => bytes < 1024 ? bytes + " B" : bytes < 1048576 ?
                     (bytes/1024).toFixed(1) + " KiB" : +(bytes/1048576).toFixed(2) + " MiB";
                 const reserved = s.usage.reserved_bytes || 0;
                 const available = Math.max(0, s.usage.limit_bytes - s.usage.used_bytes - reserved);
                 const usage = new Setting(container).setName(localize("笔记、图片及附件"))
-                    .setDesc(localize("上次预检已用 ") + size(s.usage.used_bytes) + " / " + size(s.usage.limit_bytes) +
+                    .setDesc(localize("上次查询已用 ") + size(s.usage.used_bytes) + " / " + size(s.usage.limit_bytes) +
                         (reserved ? localize(" · 预留 {0}", size(reserved)) : "") + localize(" · 可用 {0}", size(available)));
                 const bar = usage.controlEl.createEl("progress", {cls:"smartmd-keep-usage"});
                 bar.max = s.usage.limit_bytes;
                 bar.value = s.usage.used_bytes + reserved;
                 bar.setAttribute("aria-label",usage.descEl.textContent || "");
+                if (!available) usage.descEl.createDiv({cls:"smartmd-warning",
+                    text:localize("空间已用尽。请先释放云端空间，再重试新增内容。本地文件保留。")});
             }
         }
         for (const path of this.drafts?.getAiPendingPaths() || []) {
@@ -254,9 +337,10 @@ export class LibraryControls {
         }
         for (const note of s.bindings) {
             const count = s.feedbackCounts?.["note:"+note.key];
-            if (!count || note.removed) continue;
-            new Setting(container).setName(note.path).setDesc(count+localize(" 条读者意见待处理"))
-                .addButton(b=>b.setButtonText(localize("查看意见")).onClick(action(()=>this.feedback(note.path))));
+            if (!count || note.kind!=="note" || note.removed || s.deleted.includes(note.key) || s.movedOut?.includes(note.key)) continue;
+            const path = s.moves[note.key] || note.path;
+            new Setting(container).setName(path).setDesc(count+localize(" 条读者意见待处理"))
+                .addButton(b=>b.setButtonText(localize("查看意见")).onClick(action(()=>this.feedback(path,undefined,undefined,s,note.key))));
         }
         for (const key of s.conflicts || []) {
             const path = s.bindings.find(b=>b.key===key)?.path;
@@ -325,7 +409,7 @@ export class LibraryControls {
         }
         for (const entry of s.archives || []) {
             new Setting(container).setName(entry.path || localize("整个库")).setDesc(localize("已取消发布"))
-                .addButton(b => b.setButtonText(localize("历史意见")).onClick(action(() => this.feedback(entry.path,undefined,entry.id))));
+                .addButton(b => b.setButtonText(localize("历史意见")).onClick(action(() => this.feedback(entry.path,undefined,entry.id,s))));
         }
     }
 }

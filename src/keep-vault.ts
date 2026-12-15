@@ -82,7 +82,12 @@ export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], h
     };
     const attachments = new Set<TFile>();
     for (const file of files) {
-        if (!include(file.path) || !allowedPath(file.path)) continue;
+        if (!include(file.path)) continue;
+        if (!allowedPath(file.path)) {
+            if (state.mode === "B" && !file.path.split("/").some(part => part.startsWith(".") || /^(node_modules|_suite_staging)$/i.test(part)))
+                skipped.push(file.path);
+            continue;
+        }
         if (file.extension.toLowerCase() !== "md") {
             if (state.mode === "B") attachments.add(file);
             continue;

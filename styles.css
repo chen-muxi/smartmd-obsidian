@@ -1224,3 +1224,18 @@ input.smartmd-microsoft-address[hidden] { display: none; }
     overflow-wrap: anywhere;
     user-select: text;
 }
+
+.smartmd-keep-shared {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-self: center;
+    margin-inline-end: 4px;
+    color: var(--interactive-accent);
+}
+.smartmd-keep-shared svg {
+    width: 14px;
+    height: 14px;
+}
+.smartmd-auth-url {
+    width: 100%;
+}
