@@ -1148,6 +1148,8 @@
     .smartmd-settings .smartmd-settings-tab { flex: 1 0 auto; min-height: 40px; padding-inline: 9px; }
     .smartmd-settings-content .setting-item { flex-wrap: wrap; gap: 8px; }
     .smartmd-settings-content .setting-item-info { min-width: 0; flex: 1 1 15rem; }
+    /* Mobile settings stack vertically. A width basis becomes a fixed height there. */
+    .is-mobile .smartmd-settings-content .setting-item-info { flex-basis: auto; }
     .smartmd-settings-content .setting-item-control { max-width: 100%; flex-wrap: wrap; }
     .smartmd-settings-content .setting-item-control button:not(.clickable-icon) {
         max-width: 100%;

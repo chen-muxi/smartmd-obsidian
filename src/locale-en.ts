@@ -1776,7 +1776,7 @@ export const englishMessages: Readonly<Record<string, string>> = {
     "账号空间 {0}/3（所有知识库共用）": "Publishing spaces: {0}/3 across all vaults",
     "账号空间待查询": "Checking your publishing spaces",
     "账号空间：{0}/3（所有知识库共用）": "Organisation: {0} 3 (all share)",
-    "账号空间：{0}/3（所有知识库共用）。新文档默认等待确认。": "Account space: {0} . The new document awaits confirmation by default.",
+    "账号空间：{0}/3（所有知识库共用）。持续发布中的文件夹或整库会自动发布新增的 Markdown。": "Publishing spaces: {0}/3 across all vaults. New Markdown files in continuously published folders or vaults are published automatically.",
     "账号空间：待查询": "Account space: to be consulted",
     "账号空间：待查询。所有知识库共用最多 3 个名额，可点管理查询。": "Account space: To be consulted. All vaults share a maximum of 3 slots to manage queries on a number.",
     "账号：": "account: ",

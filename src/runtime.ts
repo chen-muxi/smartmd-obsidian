@@ -1341,7 +1341,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             .setName(localize("发布空间"))
             .setDesc(this.runtime.publish.accountSpaceCount() === null
                 ? localize("账号空间：待查询。所有知识库共用最多 3 个名额，可点管理查询。")
-                : localize("账号空间：{0}/3（所有知识库共用）。新文档默认等待确认。", this.runtime.publish.accountSpaceCount()));
+                : localize("账号空间：{0}/3（所有知识库共用）。持续发布中的文件夹或整库会自动发布新增的 Markdown。", this.runtime.publish.accountSpaceCount()));
         const actions = spaceSetting.infoEl.createDiv({ cls: "smartmd-setting-actions" });
         const pubCurrentBtn = actions.createEl("button", {
             text: localize("发布当前文档"),
