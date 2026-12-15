@@ -164,7 +164,7 @@ export class LibraryControls {
                 .setDesc(localize("首次使用可新建云端库。连接已有云端库时，建议从空的本地库开始。"))
                 .addButton(b => b.setButtonText(localize("登录 SmartKeep")).setCta()
                     .onClick(action(() => sync.api.authorize(sync.api.preferredSite(),expired))));
-            container.createEl("p",{text:localize("授权后，本库的 OneDrive 和传统自动发布会暂停，原链接仍有效。确认预览后才开始同步。")});
+            container.createEl("p",{text:localize("授权后，本库的 OneDrive 和分享发布的自动更新会暂停，原链接仍有效。确认预览后才开始同步。")});
             container.createEl("p",{text:localize("笔记默认私有。已分享目录内的新笔记会沿用该目录的访问权限。")});
         }
         if (s) {
@@ -283,7 +283,7 @@ export class LibraryControls {
         new Setting(container).setName(localize("设备连接")).setDesc(localize("重新授权时请选择同一站点和知识库。"))
             .addButton(b => b.setButtonText(localize("重新授权")).setDisabled(sync.busy || !!waiting).onClick(action(() => sync.api.authorize(s.site,expired))))
             .addButton(b => b.setButtonText(localize("断开本机")).setDisabled(sync.busy).onClick(action(async () => {
-                if (await this.confirm(localize("停止本机连接并清除设备凭据，保留现有分享及本地文件。OneDrive 和传统发布需手动确认恢复。"))) await sync.disconnect();
+                if (await this.confirm(localize("停止本机连接并清除设备凭据，保留现有分享及本地文件。OneDrive 和分享发布需手动确认恢复。"))) await sync.disconnect();
             })));
         for (const range of s.releases) {
             const label = range.access==="protected" ? localize("提取码保护") : range.access==="public" ? localize("公开链接") : localize("权限待刷新");

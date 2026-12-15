@@ -109,7 +109,7 @@ export class SmartMDRuntime {
         if (this.keep?.state || this.keep?.connecting || this.keep?.api.pendingSite) {
             const state = this.keep.summary;
             this.statusBarItem.setText("SmartKeep · " + state);
-            this.statusBarItem.title = localize("打开 SmartKeep 同步与发布");
+            this.statusBarItem.title = localize("打开云端互联");
             return;
         }
         this.statusBarItem.setText(this.statusBarText ? localizeMessage(this.statusBarText) : localize("SmartMD: 就绪"));
@@ -396,7 +396,7 @@ export class SmartMDRuntime {
         });
         addCommand({
             id: "suite-open-publish-manager",
-            name: localize("管理传统发布"),
+            name: localize("管理分享发布"),
             callback: () => this.openSettingsTab("traditional"),
         });
         if (this.supportsOneDrive) {
@@ -420,7 +420,7 @@ export class SmartMDRuntime {
             const element = this.plugin.addRibbonIcon(icon, localize(label), action);
             this.ribbonLabels.set(element, label);
         };
-        addIcon("cloud", localize("SmartKeep 同步与发布"), () => this.openSettingsTab("publish"));
+        addIcon("cloud", localize("云端互联"), () => this.openSettingsTab("publish"));
         addIcon("refresh-cw", localize("SmartMD 云端同步"), () => {
             if (this.keep.state?.mode==="B") {
                 if (this.keep.state.paused) this.openSettingsTab("publish");
@@ -474,10 +474,10 @@ export class SmartMDRuntime {
             }
             if (!this.keep.state &&
                 (file instanceof TFolder || (file instanceof TFile && file.extension.toLowerCase()==="md"))) {
-                menu.addItem(item => item.setTitle(localize("连接 SmartKeep 同步与发布")).setIcon("cloud-upload")
+                menu.addItem(item => item.setTitle(localize("通过「云端互联」连接 SmartKeep")).setIcon("cloud-upload")
                     .onClick(() => this.openSettingsTab("publish")));
                 if (!this.isSmartKeepSignedIn()) {
-                    menu.addItem(item => item.setTitle(localize("传统发布")).setIcon("globe")
+                    menu.addItem(item => item.setTitle(localize("分享发布")).setIcon("globe")
                         .onClick(() => this.openSettingsTab("traditional")));
                     return;
                 }
@@ -496,13 +496,13 @@ export class SmartMDRuntime {
             }
             if (file instanceof TFile && file.extension.toLowerCase() === "md") {
                 menu.addItem((item) => item
-                    .setTitle(localize("传统发布"))
+                    .setTitle(localize("分享发布"))
                     .setIcon("cloud-upload")
                     .onClick(() => void this.publish.publishFile(file)));
             }
             if (file instanceof TFolder) {
                 menu.addItem((item) => item
-                    .setTitle(localize("传统发布此文件夹"))
+                    .setTitle(localize("通过「分享发布」发布此文件夹"))
                     .setIcon("cloud-upload")
                     .onClick(() => void this.publish.publishFolder(file)));
             }
@@ -1111,28 +1111,28 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const header = container.createDiv({ cls: "smartmd-settings-header" });
         const keep = this.runtime.keep;
         const message = keep.retired
-            ? localize("旧版 SmartKeep 连接已停用。请在 SmartKeep 设置中核对连接状态。")
+            ? localize("旧版 SmartKeep 连接已停用。请在「云端互联」中核对连接状态。")
             : keep.state
-            ? localize("本库已连接 SmartKeep。OneDrive 和传统自动发布已暂停，原分享链接仍有效。")
+            ? localize("本库已连接 SmartKeep。OneDrive 和分享发布的自动更新已暂停，原分享链接仍有效。")
             : this.runtime.supportsOneDrive
-                ? localize("每个库可选 SmartKeep 或 OneDrive 同步。只想分享？可单独使用传统发布。")
-                : localize("可连接 SmartKeep 双向同步，也可单独使用传统发布。");
+                ? localize("用「云端互联」同步到 SmartKeep，或用「多端同步」连接 OneDrive。只想发链接，可选「分享发布」。")
+                : localize("可连接 SmartKeep 双向同步，也可单独使用分享发布。");
         header.createEl("p", { text: message });
     }
 
     private renderNavigation(container: HTMLElement): void {
         const tabs: Array<{ id: typeof this.activePage; label: string }> = [
             { id: "home", label: localize("首页") },
-            { id: "publish", label: localize("SmartKeep 同步与发布") },
+            { id: "publish", label: localize("云端互联") },
+            { id: "ai", label: localize("AI 编辑") },
         ];
         if (this.runtime.supportsOneDrive) {
-            tabs.push({ id: "onedrive", label: "OneDrive" });
+            tabs.push({ id: "onedrive", label: localize("多端同步") });
         }
-        tabs.push({ id: "traditional", label: localize("传统发布") });
+        tabs.push({ id: "traditional", label: localize("分享发布") });
         if (this.runtime.supportsExternalFolderSync) {
             tabs.push({ id: "external", label: localize("外部文件夹") });
         }
-        tabs.push({ id: "ai", label: localize("AI 编辑") });
         tabs.push({ id: "about", label: localize("关于") });
 
         const navigation = container.createDiv({ cls: "smartmd-settings-tabs" });
@@ -1181,37 +1181,37 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const cards: Array<{ page: typeof this.activePage; title: string; description: string; status: string }> = [
             {
                 page: "publish",
-                title: localize("SmartKeep 同步与发布"),
+                title: localize("云端互联"),
                 description: this.runtime.keep.retired
-                    ? localize("旧版 SmartKeep 连接已停用。请在 SmartKeep 设置中核对连接状态。")
+                    ? localize("旧版 SmartKeep 连接已停用。请在「云端互联」中核对连接状态。")
                     : this.runtime.keep.state
-                    ? localize("管理同步和分享。已分享目录内新增笔记会自动分享。")
-                    : localize("推荐 · 双向同步，笔记默认私有，按需分享。已分享目录会自动分享新增笔记。"),
+                    ? localize("管理 SmartKeep 同步和分享。已分享目录内新增笔记会自动分享。")
+                    : localize("与 SmartKeep 双向同步，笔记默认私有，按需分享。已分享目录会自动分享新增笔记。"),
                 status: this.runtime.keep.summary,
             },
             {
-                page: "traditional",
-                title: localize("传统发布"),
-                description: localize("无需开启同步，可搭配 OneDrive。所有知识库共用 3 个发布空间。"),
-                status: this.legacyPaused ? localize("已暂停") : this.runtime.isSmartKeepSignedIn() ? localize("管理") : localize("登录 SmartMD"),
-            },
-            {
                 page: "ai",
-                title: localize("基础 AI 编辑器"),
+                title: localize("AI 编辑"),
                 description: localize("使用自备模型生成修改建议，确认差异后再写入文档。"),
                 status: shared.aiApiUrl && shared.aiModel ? localize("模型信息已配置") : localize("等待配置模型"),
             },
+            {
+                page: "traditional",
+                title: localize("分享发布"),
+                description: localize("无需开启同步，可搭配 OneDrive。所有知识库共用 3 个发布空间。"),
+                status: this.legacyPaused ? localize("已暂停") : this.runtime.isSmartKeepSignedIn() ? localize("管理") : localize("登录 SmartMD"),
+            },
         ];
         if (this.runtime.supportsOneDrive) {
-            cards.splice(1, 0, {
+            cards.splice(2, 0, {
                 page: "onedrive",
-                title: localize("OneDrive 多设备同步"),
-                description: localize("在插件独立空间同步知识库文件和非敏感插件状态。"),
+                title: localize("多端同步"),
+                description: localize("使用 OneDrive 在设备间同步笔记、附件和非敏感插件设置。"),
                 status: this.legacyPaused ? localize("已暂停") : localizeMessage(this.runtime.oneDrive.statusText()),
             });
         }
         if (this.runtime.supportsExternalFolderSync) {
-            cards.splice(cards.length - 1, 0, {
+            cards.push({
                 page: "external",
                 title: localize("外部文件夹同步"),
                 description: localize("扫描外部文件夹及子目录中的全部 Markdown，保留原目录结构并在知识库内建立副本；任一端修改都会实时同步。"),
@@ -1312,16 +1312,16 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const auth = this.runtime.smartkeepAuth;
         const region = signedIn ? auth.activeRegion() : auth.preferredRegion();
         const connected = this.legacyPaused;
-        container.createEl("h2", { text: localize("传统发布") });
+        container.createEl("h2", { text: localize("分享发布") });
         container.createEl("p", { text: connected
-            ? localize("已连接 SmartKeep，传统发布已暂停。原链接仍有效，可管理和撤回。断开后请重新确认发布范围。")
+            ? localize("已连接 SmartKeep，分享发布已暂停。原链接仍有效，可管理和撤回。断开后请重新确认发布范围。")
             : localize("无需开启同步，可搭配 OneDrive。所有知识库共用 3 个发布空间。") });
         container.createEl("p", { text: localize("SmartMD 只保留最新版 Markdown 和问题反馈，不保存本地图片或正文历史版本。公开链接会自动保存到 SmartKeep，密码内容不会生成书签。") });
         new Setting(container)
             .setName(signedIn ? localize("发布账号：{0}", local.smartkeepAccountName) : localize("发布账号：尚未登录"))
             .setDesc(signedIn
                 ? localize("该 SmartKeep 账号用于确认发布内容所有者、管理问题反馈和保存公开发布链接。")
-                : localize("使用 SmartKeep 账号登录传统发布，无需连接同步。"))
+                : localize("使用 SmartKeep 账号登录即可分享，无需开启同步。"))
             .addButton((button) => button
                 .setButtonText(signedIn ? localize("退出") : localize("登录 SmartMD"))
                 .setCta()
