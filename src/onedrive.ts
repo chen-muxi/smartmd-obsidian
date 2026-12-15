@@ -3214,6 +3214,9 @@ export class OneDriveSyncService {
         const settings = this.settings();
         // Invalidate pending inbound settings immediately, before any await.
         const stopped = this.authority.stop(settings);
+        // Match startup normalization immediately. A revoked automatic grant
+        // must not block a later, explicitly requested manual recheck.
+        settings.enabled = false;
         const resumedStopped = this.resumedTransientState
             ? this.authority.stop(this.resumedTransientState) : Promise.resolve();
         this.resumedApprovalGeneration++;
