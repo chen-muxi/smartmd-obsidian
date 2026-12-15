@@ -66,6 +66,10 @@ export class KeepApi {
     private refreshing?: Promise<Token>;
     constructor(private store: SmartMDStore) {}
 
+    preferredSite(): Site {
+        return this.store.settings.local.interfaceLanguage === "zh-CN" ? "cn" : "me";
+    }
+
     get pendingSite(): Site | undefined {
         return this.pending && this.pending.expires > Date.now() ? this.pending.site : undefined;
     }
@@ -82,6 +86,7 @@ export class KeepApi {
         const verifier = encode(crypto.getRandomValues(new Uint8Array(48)));
         const state = encode(crypto.getRandomValues(new Uint8Array(32)));
         const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+        if (!this.store.settings.local.keep && site !== this.preferredSite()) return;
         this.cancelAuthorization();
         this.expiration = window.setTimeout(() => {
             if (this.pending?.state !== state) return;
@@ -114,7 +119,8 @@ export class KeepApi {
             this.cancelAuthorization();
             throw new Error(localize("本次授权未通过，原有连接不变。"));
         }
-        if (!pending || pending.state !== params.state || !params.code || Date.now() >= pending.expires)
+        if (!pending || pending.state !== params.state || !params.code || Date.now() >= pending.expires ||
+            (!this.store.settings.local.keep && pending.site !== this.preferredSite()))
             throw new Error(localize("授权已过期，请重新连接"));
         this.cancelAuthorization();
         const token = await this.token(pending.site, {
@@ -123,6 +129,7 @@ export class KeepApi {
         });
         const mode = "B";
         const previous = this.store.settings.local.keep;
+        if (!previous && pending.site !== this.preferredSite()) throw new Error(localize("授权已过期，请重新连接"));
         if (previous?.transition) throw new Error(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
         if (previous && (previous.site !== token.site || previous.library !== token.library_id ||
             previous.mode !== mode)) throw new Error(localize("请使用当前知识库和原模式重新授权"));

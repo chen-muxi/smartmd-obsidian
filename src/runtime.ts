@@ -119,6 +119,8 @@ export class SmartMDRuntime {
     async changeInterfaceLanguage(language: InterfaceLanguage): Promise<void> {
         const previous = this.store.settings.local.interfaceLanguage;
         if (language === previous) return;
+        if (this.store.switchingKeep) throw new Error(localize("正在连接 SmartKeep"));
+        if (!this.keep.state && this.keep.api.pendingSite) this.keep.api.cancelAuthorization();
         this.store.settings.local.interfaceLanguage = language;
         try {
             await this.store.save();
@@ -1161,6 +1163,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 .addOption("en", "English")
                 .addOption("zh-CN", "简体中文")
                 .setValue(this.runtime.store.settings.local.interfaceLanguage)
+                .setDisabled(!!this.runtime.store.switchingKeep)
                 .onChange(async value => {
                     if (value !== "en" && value !== "zh-CN") return;
                     dropdown.setDisabled(true);

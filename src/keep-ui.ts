@@ -161,9 +161,9 @@ export class LibraryControls {
         }
         if (!s && !waiting) {
             new Setting(container).setName(localize("登录 SmartKeep 并连接此知识库"))
-                .setDesc(localize("选择账号所在站点。首次使用可新建云端库；连接已有云端库时，建议从空的本地库开始。"))
-                .addButton(b => b.setButtonText(localize("登录国内站")).setCta().onClick(action(() => sync.api.authorize("cn",expired))))
-                .addButton(b => b.setButtonText(localize("登录国际站")).onClick(action(() => sync.api.authorize("me",expired))));
+                .setDesc(localize("首次使用可新建云端库。连接已有云端库时，建议从空的本地库开始。"))
+                .addButton(b => b.setButtonText(localize("登录 SmartKeep")).setCta()
+                    .onClick(action(() => sync.api.authorize(sync.api.preferredSite(),expired))));
             container.createEl("p",{text:localize("授权后，本库的 OneDrive 和传统自动发布会暂停，原链接仍有效。确认预览后才开始同步。")});
             container.createEl("p",{text:localize("笔记默认私有。已分享目录内的新笔记会沿用该目录的访问权限。")});
         }
