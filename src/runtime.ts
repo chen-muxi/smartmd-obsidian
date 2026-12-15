@@ -1029,7 +1029,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         this.externalRows.clear();
         containerEl.empty();
         containerEl.addClass("smartmd-settings");
-        this.renderHeader(containerEl);
+        if (this.activePage !== "publish" || this.runtime.keep.state) this.renderHeader(containerEl);
         this.renderNavigation(containerEl);
 
         const content = containerEl.createDiv({ cls: "smartmd-settings-content" });
@@ -1186,7 +1186,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                     ? localize("旧版 SmartKeep 连接已停用。请在「云端互联」中核对连接状态。")
                     : this.runtime.keep.state
                     ? localize("管理 SmartKeep 同步和分享。已分享目录内新增笔记会自动分享。")
-                    : localize("与 SmartKeep 双向同步，笔记默认私有，按需分享。已分享目录会自动分享新增笔记。"),
+                    : localize("用 SmartKeep 在手机、电脑和网页间同步笔记，免费享有 200 MiB 空间。还能分享笔记、接收读者意见。"),
                 status: this.runtime.keep.summary,
             },
             {
@@ -1233,7 +1233,8 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             button.createDiv({ cls: card.page === "publish" ? "smartmd-feature-status smartmd-keep-home" : "smartmd-feature-status", text: card.status });
             button.createDiv({ cls: "smartmd-feature-title", text: card.title });
             button.createEl("p", { text: card.description });
-            button.createDiv({ cls: "smartmd-home-link", text: localize("进入设置") });
+            button.createDiv({ cls: "smartmd-home-link", text: card.page === "publish" && !this.runtime.keep.state && !this.runtime.keep.api.pendingSite && !this.runtime.keep.connecting
+                ? localize("了解权益并连接 SmartKeep") : localize("进入设置") });
             button.addEventListener("click", () => {
                 this.activePage = card.page;
                 this.display();

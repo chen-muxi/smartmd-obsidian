@@ -1,5 +1,5 @@
 import { localize } from "./localization";
-import { App, Modal, Notice, Setting } from "obsidian";
+import { App, Modal, Notice, Setting, setIcon } from "obsidian";
 import { ConfirmModal, PublishService } from "./publish";
 import { KeepSync } from "./keep-sync";
 import { AccessKind, PublishRange, Scope, contains } from "./keep-vault";
@@ -133,7 +133,9 @@ export class LibraryControls {
         const sync = this.sync;
         const s = sync.state;
         const action = (fn: () => Promise<unknown>) => () => void fn().catch(report).finally(refresh);
-        container.createEl("h2", { text: localize("SmartKeep 知识笔记") });
+        if (s || sync.connecting || sync.api.pendingSite) {
+            container.createEl("h2", { text: localize("SmartKeep 知识笔记") });
+        }
         if (s && sync.retired) {
             const warning = new Setting(container).setName(localize("已暂停")).setDesc(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
             if (!s.transition && !s.publication) warning.addButton(b=>b.setButtonText(localize("断开本机"))
@@ -160,12 +162,30 @@ export class LibraryControls {
                 }));
         }
         if (!s && !waiting) {
-            new Setting(container).setName(localize("登录 SmartKeep 并连接此知识库"))
-                .setDesc(localize("首次使用可新建云端库。连接已有云端库时，建议从空的本地库开始。"))
-                .addButton(b => b.setButtonText(localize("登录 SmartKeep")).setCta()
-                    .onClick(action(() => sync.api.authorize(sync.api.preferredSite(),expired))));
-            container.createEl("p",{text:localize("授权后，本库的 OneDrive 和分享发布的自动更新会暂停，原链接仍有效。确认预览后才开始同步。")});
-            container.createEl("p",{text:localize("笔记默认私有。已分享目录内的新笔记会沿用该目录的访问权限。")});
+            const intro = container.createDiv({ cls: "smartmd-connect" });
+            intro.createEl("h2", { text: localize("在手机上记，回到电脑接着写") });
+            intro.createEl("p", { text: localize("云端互联会把本地知识库和 SmartKeep 的「知识笔记」双向同步。在 Obsidian 或 SmartKeep 网页上修改，其他已连接的设备也会更新。") });
+            const benefits = intro.createEl("ul");
+            for (const [icon, title, detail] of [
+                ["cloud", localize("免费使用 200 MiB 云空间"), localize("笔记正文、图片和附件共用账号额度。公网图片只保留链接，不会另存一份。")],
+                ["link", localize("分享链接，按需设置提取码"), localize("可分享单篇笔记或整个文件夹，不受「分享发布」3 个空间的限制。")],
+                ["message-circle", localize("读者订阅更新，你在两端查看意见"), localize("更新笔记后，读者用原链接就能看新版。你可以在 Obsidian 和 SmartKeep 查看读者意见。")],
+            ]) {
+                const row = benefits.createEl("li");
+                const glyph = row.createSpan();
+                glyph.setAttribute("aria-hidden", "true");
+                setIcon(glyph, icon);
+                const body = row.createDiv();
+                body.createEl("strong", { text: title });
+                body.createDiv({ text: detail });
+            }
+            const privacy = intro.createDiv({ cls: "smartmd-connect-privacy" });
+            privacy.createDiv({ text: localize("同步默认私密。已分享目录内的新笔记会继承该目录的权限。") });
+            privacy.createDiv({ text: localize("授权后，本库的 OneDrive 和「分享发布」自动更新会暂停，原链接仍有效。预览并确认后才会同步修改和删除。") });
+            const login = intro.createEl("button", { cls: "mod-cta", text: localize("登录 SmartKeep") });
+            login.type = "button";
+            login.addEventListener("click", action(() => sync.api.authorize(sync.api.preferredSite(),expired)));
+            intro.createEl("p", { cls: "smartmd-connect-hint", text: localize("登录后可新建云端库。连接已有云端库时，建议从空的本地库开始。") });
         }
         if (s) {
             const info = new Setting(container).setClass("smartmd-keep-state").setName(sync.summary);
