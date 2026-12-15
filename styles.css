@@ -18,15 +18,11 @@
 .smartmd-settings-tabs {
     display: flex;
     gap: 6px;
-    overflow-x: auto;
-    margin: 0 0 24px;
+    flex-wrap: wrap;
+    margin: 0 0 16px;
     padding: 0 0 12px;
     border-bottom: 1px solid var(--background-modifier-border);
-    scrollbar-width: none;
-}
 
-.smartmd-settings-tabs::-webkit-scrollbar {
-    display: none;
 }
 
 .smartmd-settings-tab {
@@ -1135,3 +1131,30 @@
 .smartmd-keep-state .setting-item-name { font-weight: var(--font-semibold); }
 .smartmd-keep-guide { margin-top: var(--size-4-2); color: var(--text-normal); overflow-wrap: anywhere; }
 .smartmd-keep-usage { width: min(9rem, 27vw); accent-color: var(--interactive-accent); }
+
+.smartmd-settings { container-type: inline-size; }
+.smartmd-settings .smartmd-settings-tab {
+    max-width: 100%;
+    height: auto;
+    padding-block: 5px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.smartmd-settings-content :is(.setting-item-name, .setting-item-description, .smartmd-feature-status) {
+    overflow-wrap: anywhere;
+}
+@container (max-width: 540px) {
+    .smartmd-settings-tabs { gap: 4px; margin-bottom: 12px; }
+    .smartmd-settings .smartmd-settings-tab { flex: 1 0 auto; min-height: 40px; padding-inline: 9px; }
+    .smartmd-settings-content .setting-item { flex-wrap: wrap; gap: 8px; }
+    .smartmd-settings-content .setting-item-info { min-width: 0; flex: 1 1 15rem; }
+    .smartmd-settings-content .setting-item-control { max-width: 100%; flex-wrap: wrap; }
+    .smartmd-settings-content .setting-item-control button:not(.clickable-icon) {
+        max-width: 100%;
+        white-space: normal;
+        height: auto;
+        min-height: 40px;
+        overflow-wrap: anywhere;
+    }
+    .smartmd-feature-card p { margin-bottom: 6px; }
+}

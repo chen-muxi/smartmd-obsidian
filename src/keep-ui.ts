@@ -273,11 +273,6 @@ export class LibraryControls {
                     modal.open();
                 })));
         }
-        new Setting(container).setName(localize("设备连接")).setDesc(localize("重新授权时请选择同一站点和知识库。"))
-            .addButton(b => b.setButtonText(localize("重新授权")).setDisabled(sync.busy || !!waiting).onClick(action(() => sync.api.authorize(s.site,expired))))
-            .addButton(b => b.setButtonText(localize("断开本机")).setDisabled(sync.busy).onClick(action(async () => {
-                if (await this.confirm(localize("停止本机连接并清除设备凭据，保留现有分享及本地文件。OneDrive 和传统发布需手动确认恢复。"))) await sync.disconnect();
-            })));
         new Setting(container).setName(localize("发布到 SmartKeep")).setDesc(localize("笔记默认私有。已分享目录内的新笔记会沿用该目录的访问权限。"))
             .addButton(b => b.setButtonText(localize("当前笔记")).onClick(() => {
                 const file = this.app.workspace.getActiveFile();
@@ -285,10 +280,11 @@ export class LibraryControls {
                 else new Notice(localize("请先打开一篇 Markdown 笔记"));
             }))
             .addButton(b => b.setButtonText(localize("整个库")).onClick(() => this.publish({ kind:"vault", path:"" })));
-        for (const entry of s.archives || []) {
-            new Setting(container).setName(entry.path || localize("整个库")).setDesc(localize("已取消发布"))
-                .addButton(b => b.setButtonText(localize("历史意见")).onClick(action(() => this.feedback(entry.path,undefined,entry.id))));
-        }
+        new Setting(container).setName(localize("设备连接")).setDesc(localize("重新授权时请选择同一站点和知识库。"))
+            .addButton(b => b.setButtonText(localize("重新授权")).setDisabled(sync.busy || !!waiting).onClick(action(() => sync.api.authorize(s.site,expired))))
+            .addButton(b => b.setButtonText(localize("断开本机")).setDisabled(sync.busy).onClick(action(async () => {
+                if (await this.confirm(localize("停止本机连接并清除设备凭据，保留现有分享及本地文件。OneDrive 和传统发布需手动确认恢复。"))) await sync.disconnect();
+            })));
         for (const range of s.releases) {
             const label = range.access==="protected" ? localize("提取码保护") : range.access==="public" ? localize("公开链接") : localize("权限待刷新");
             const row = new Setting(container).setName(range.path || localize("整个库")).setDesc(label+" · "+range.url)
@@ -301,6 +297,10 @@ export class LibraryControls {
                 if (range.access==="protected") access.addButton(b=>b.setButtonText(localize("解除提取码"))
                     .setDisabled(sync.busy).onClick(action(()=>this.editAccess(range,"public"))));
             }
+        }
+        for (const entry of s.archives || []) {
+            new Setting(container).setName(entry.path || localize("整个库")).setDesc(localize("已取消发布"))
+                .addButton(b => b.setButtonText(localize("历史意见")).onClick(action(() => this.feedback(entry.path,undefined,entry.id))));
         }
     }
 }
