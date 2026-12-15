@@ -46,6 +46,7 @@ export interface MicrosoftDeviceCodeChallenge {
 
 export class SmartMDStore {
     switchingKeep = false;
+    freshSettings = false;
     settings: SmartMDSettings = mergeSettings(undefined);
     private listeners = new Set<() => void>();
     private secretCache = new Map<string, string>();
@@ -104,6 +105,7 @@ export class SmartMDStore {
                 }
             } catch {}
         }
+        this.freshSettings = !raw.suiteV2;
         this.settings = mergeSettings(raw.suiteV2);
         this.preserveInactiveOneDrive = !Platform.isDesktopApp && !this.currentPhysicalVaultRoot();
         if (this.preserveInactiveOneDrive) {

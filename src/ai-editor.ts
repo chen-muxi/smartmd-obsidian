@@ -422,9 +422,13 @@ export class AIEditorView extends ItemView {
     private renderConversation(root: HTMLElement): HTMLElement {
         const transcript = root.createDiv({ cls: "smartmd-ai-transcript", attr: { role: "log", "aria-live": "polite" } });
         if (!this.messages.length) transcript.createEl("p", {
-            text: localize("在笔记编辑区右键，选择编辑选中文字或整篇文档。"),
+            text: localize("在笔记中选中文字，使用 AI 编辑命令。也可以直接提问。"),
             cls: "smartmd-ai-chat-hint"
         });
+        if (!this.messages.length && this.runtime?.openSettingsTab) {
+            transcript.createEl("button", {text: localize("配置模型"), attr:{type:"button"}})
+                .onclick = () => this.runtime?.openSettingsTab("ai");
+        }
         this.actionMenu = undefined;
         for (const message of this.messages) {
             const row = message.role === "user" ? transcript.createDiv({ cls: "smartmd-ai-user-message" }) : transcript;
@@ -485,6 +489,12 @@ export class AIEditorView extends ItemView {
             cancel.disabled = apply.disabled = this.busy || this.committing || this.restoring;
             cancel.onclick = () => { if (this.suggestion === change) this.cancelReview(); };
             apply.onclick = () => { if (this.suggestion === change) void this.accept(); };
+        }
+        for (const prompt of this.quote && !this.busy && !this.suggestion ? ["精简文字，保留原意", "润色表达，保留格式"] : []) {
+            composer.createEl("button", {text: localize(prompt), attr:{type:"button"}}).onclick = () => {
+                if (!input.value.trim()) this.chatInput = input.value = localize(prompt);
+                input.focus();
+            };
         }
         const inputBox = composer.createDiv({ cls: "smartmd-ai-input-box" });
         const input = inputBox.createEl("textarea", {

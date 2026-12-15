@@ -38,6 +38,12 @@ export class KeepSync {
     private queued = false;
     private incomplete = false;
     private failed = false;
+    get canRetry() { return this.failed && !this.busy; }
+    private phase = "";
+    private reportPhase(label: string) {
+        this.phase = label;
+        this.progress();
+    }
     private publishing = false;
     private generation = 0;
 
@@ -47,7 +53,7 @@ export class KeepSync {
         if (this.api.pendingSite) return localize("等待浏览器授权");
         if (!s) return localize("连接 SmartKeep");
         if (this.retired) return localize("已暂停");
-        if (this.busy) return localize(this.publishing ? "正在处理分享" : "同步处理中");
+        if (this.busy) return localize(this.publishing ? "正在处理分享" : "同步处理中") + (this.phase ? " · " + this.phase : "");
         if (s.publication) return localize("分享结果待核对");
         if (this.failed) return (s.paused ? localize("已暂停") + " · " : "") + localize("上次操作未完成");
         if (s.paused) return localize(this.firstSync ? "等待预览" : "已暂停");
@@ -1079,7 +1085,7 @@ export class KeepSync {
         this.failed = false;
         const generation = this.generation;
         try {
-            this.progress();
+            this.reportPhase(localize("检查同步范围"));
             this.guard(s);
             if (s.publication) {
                 const key = s.publication.key;
@@ -1142,6 +1148,7 @@ export class KeepSync {
                 await this.store.save();
             }
             if (lib.content_sync_state === "paused") throw new Error(localize("云端已暂停同步"));
+            this.reportPhase(localize("接收云端更新"));
             await this.pull(s);
             await this.refreshRanges(s);
             if (s.mode==="A") await this.removeMovedMembers(s);
@@ -1158,6 +1165,7 @@ export class KeepSync {
             const held = s.bindings.filter(b=>!b.removed && blocked(b.path));
             if (publish && (held.length || s.deferred?.length)) throw new Error(localize("发布前请核对待处理的文件或目录"));
             const scopes = s.mode === "B" ? [vaultScope] : s.releases.filter(r => !r.paused);
+            this.reportPhase(localize("检查本地文件"));
             const { items, skipped } = await inventory(this.app, s, publish && s.mode === "A" ? [publish] : scopes, this.held, publish);
             await this.store.save();
             const verifyPublication = async()=>{
@@ -1198,6 +1206,7 @@ export class KeepSync {
             if (prepare && changed.some(item=>s.bindings.some(b=>!b.removed && b.key===item.key)))
                 throw new Error(localize("已有发布内容或共用资源发生变化，请先更新原发布再重试"));
             const manifest = prepare ? items : changed;
+            if (manifest.length) this.reportPhase(localize("核对可用容量"));
             const preflight = manifest.length ? await this.preflight(s, manifest, keys, prepare ? "publish" : "sync") : "";
             let preparation:string|undefined;
             const staged:Binding[] = [];
@@ -1211,10 +1220,13 @@ export class KeepSync {
             const assets = new Map<string,string>();
             for (const b of s.bindings) if (b.asset && !b.removed) assets.set(b.path, b.asset);
             changed.sort((a,b) => rank[a.kind] - rank[b.kind] || a.path.length - b.path.length);
+            let index = 0;
             for (const item of changed) {
+                this.reportPhase(localize("正在上传第 {0}/{1} 项", ++index, changed.length));
                 const draft = await this.upload(s,item,keys.get(parent(item.path)) || null,preflight,assets,"",preparation);
                 if (draft) staged.push(draft);
             }
+            this.reportPhase(localize("核对同步结果"));
             for (const key of [...s.deleted]) {
                 const old = s.bindings.find(b => b.key === key);
                 if (!old || old.removed || s.mode !== "B" || old.kind!=="note" || heldPaths(s)(old.path)) continue;
@@ -1294,6 +1306,7 @@ export class KeepSync {
             throw e;
         } finally {
             this.preparing = [];
+            this.phase = "";
             this.busy = false;
             this.changed();
         }

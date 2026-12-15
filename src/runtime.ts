@@ -204,7 +204,7 @@ export class SmartMDRuntime {
             settings.runAllowed = false;
             settings.enabled = false;
             settings.firstSyncCompleted = false;
-            settings.lastError = "设备身份或历史记录发生变化；执行许可已撤销，旧基线和未决项目仅供人工重新核对。";
+            settings.lastError = this.store.freshSettings && !pollutedHistory ? "" : "设备身份或历史记录发生变化；执行许可已撤销，旧基线和未决项目仅供人工重新核对。";
             settings.status = "paused";
             try {
                 window.localStorage.removeItem(`smartkeep-connect:onedrive-delta:${settings.vaultId}`);
@@ -1009,6 +1009,8 @@ export class SmartMDSettingsTab extends PluginSettingTab {
     setActivePage(page: "home" | "publish" | "traditional" | "onedrive" | "external" | "ai" | "about"): void {
         this.activePage = page;
         if (this.containerEl.isConnected) {
+            this.containerEl.scrollTop = 0;
+            this.containerEl.closest(".vertical-tab-content")?.scrollTo(0, 0);
             this.display();
         }
     }
@@ -1029,7 +1031,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         this.externalRows.clear();
         containerEl.empty();
         containerEl.addClass("smartmd-settings");
-        if (this.activePage !== "publish" || this.runtime.keep.state) this.renderHeader(containerEl);
+        if (this.activePage === "home") this.renderHeader(containerEl);
         this.renderNavigation(containerEl);
 
         const content = containerEl.createDiv({ cls: "smartmd-settings-content" });
@@ -1145,8 +1147,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             });
             button.classList.toggle("is-active", this.activePage === tab.id);
             button.addEventListener("click", () => {
-                this.activePage = tab.id;
-                this.display();
+                this.setActivePage(tab.id);
                 if (tab.id === "traditional" && this.runtime.isSmartKeepSignedIn()) {
                     void this.runtime.publish.refreshSpaces().then(() => {
                         if (this.activePage === "traditional" && this.containerEl.isConnected) this.display();
@@ -1193,7 +1194,9 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 page: "ai",
                 title: localize("AI 编辑"),
                 description: localize("使用自备模型生成修改建议，确认差异后再写入文档。"),
-                status: shared.aiApiUrl && shared.aiModel ? localize("模型信息已配置") : localize("等待配置模型"),
+                status: !shared.aiModel.trim() || !/^https?:\/\//i.test(shared.aiApiUrl.trim()) ? localize("等待配置模型")
+                    : /^https:/i.test(shared.aiApiUrl.trim()) && !this.runtime.store.getAIKey(shared.aiApiUrl)
+                    ? localize("请填写模型密钥") : localizeMessage(this.aiTestMessage || "待测试连接"),
             },
             {
                 page: "traditional",
@@ -1207,7 +1210,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 page: "onedrive",
                 title: localize("多端同步"),
                 description: localize("使用 OneDrive 在设备间同步笔记、附件和非敏感插件设置。"),
-                status: this.legacyPaused ? localize("已暂停") : localizeMessage(this.runtime.oneDrive.statusText()),
+                status: this.legacyPaused ? localize("已暂停") : this.driveStatus(),
             });
         }
         if (this.runtime.supportsExternalFolderSync) {
@@ -1236,8 +1239,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             button.createDiv({ cls: "smartmd-home-link", text: card.page === "publish" && !this.runtime.keep.state && !this.runtime.keep.api.pendingSite && !this.runtime.keep.connecting
                 ? localize("了解权益并连接 SmartKeep") : localize("进入设置") });
             button.addEventListener("click", () => {
-                this.activePage = card.page;
-                this.display();
+                this.setActivePage(card.page);
             });
         }
     }
@@ -1367,13 +1369,14 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             text: localize("重新对账"),
             attr: { type: "button" },
         });
+        reconcileBtn.disabled = !signedIn;
         reconcileBtn.addEventListener("click", async () => {
             reconcileBtn.disabled = true;
             reconcileBtn.setText(localize("正在对账..."));
             await this.runtime.publish.refreshSpaces();
             this.display();
         });
-        spaceSetting.addButton((button) => button.setButtonText(localize("管理")).setCta().onClick(() => this.runtime.publish.openManager()));
+        spaceSetting.addButton((button) => button.setDisabled(!signedIn).setButtonText(localize("管理")).setCta().onClick(() => this.runtime.publish.openManager()));
     }
 
     refreshKeepView(): void {
@@ -1395,10 +1398,18 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         if (this.runtime.keep.busy) row?.querySelectorAll("button").forEach(button => button.disabled = true);
     }
 
+    private driveStatus(): string {
+        const drive = this.runtime.oneDrive;
+        if (!drive.isBusy() && !drive.settings().lastError && !this.runtime.isMicrosoftSignedIn()) {
+            return localize(this.runtime.isMicrosoftSignInPending() ? "等待浏览器授权" : "请先登录微软账号");
+        }
+        return localizeMessage(drive.statusText());
+    }
+
     updateOneDriveStatusText(): void {
         if (this.activePage !== "onedrive" || !this.containerEl.isConnected) return;
         const status = this.containerEl.querySelector(".smartmd-onedrive-status-text");
-        if (status) status.textContent = localizeMessage(this.runtime.oneDrive.statusText());
+        if (status) status.textContent = this.driveStatus();
     }
 
     private oneDriveSection(container: HTMLElement, filesOpen: boolean, backupsOpen: boolean): void {
@@ -1414,8 +1425,8 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             ? Number(settings.lastSuccessAt) + intervalMinutes * 60 * 1000
             : 0;
         let statusDescription = nextCheckAt
-            ? localize("{0}；下次检查：{1}", localizeMessage(this.runtime.oneDrive.statusText()), new Date(Math.max(Date.now(), nextCheckAt)).toLocaleString())
-            : localizeMessage(this.runtime.oneDrive.statusText());
+            ? localize("{0}；下次检查：{1}", this.driveStatus(), new Date(Math.max(Date.now(), nextCheckAt)).toLocaleString())
+            : this.driveStatus();
         if (!settings.firstSyncCompleted && !this.runtime.oneDrive.isBusy()) {
             statusDescription += " " + localize("第一次使用时，OneDrive 可能会创建 SmartMD 文件夹。");
         }
@@ -1438,7 +1449,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 const busy = this.runtime.oneDrive.isBusy();
                 button
                     .setButtonText(localizeMessage(this.runtime.oneDrive.actionLabel()))
-                    .setDisabled(busy || !this.runtime.oneDrive.canStartManualSync())
+                    .setDisabled(busy || !this.runtime.isMicrosoftSignedIn() || !this.runtime.oneDrive.canStartManualSync())
                     .setCta()
                     .onClick(async () => {
                         if (this.runtime.oneDrive.isBusy()) return;
@@ -2228,7 +2239,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             this.aiTestMessage = matches ? "测试通过：模型已返回可应用的改写和润色结果。" : "模型设置已变化，请重新测试。";
         } catch (error) {
             const detail = error instanceof Error ? error.message : "无法连接模型";
-            this.aiTestMessage = `测试失败：${detail}`;
+            this.aiTestMessage = localize("测试失败：{0}", localizeMessage(detail));
         } finally {
             if (timer !== undefined) window.clearTimeout(timer);
             this.aiTestController = undefined;
@@ -2236,6 +2247,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             if (revision !== this.aiRevision) this.aiTestMessage = "模型设置已变化，请重新测试。";
             this.aiTestRunning = false;
             this.refreshAiTest?.();
+            if (this.activePage === "home" && this.containerEl.isConnected) this.refreshKeepView();
         }
     }
 
@@ -2244,7 +2256,8 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         this.aiAddressShown = shared.aiApiUrl;
         this.aiModelShown = shared.aiModel;
         let keyInput: HTMLInputElement | undefined;
-        new Setting(container).setClass("smartmd-settings-section-title").setName(localize("基础 AI 编辑器")).setHeading();
+        new Setting(container).setClass("smartmd-settings-section-title").setName(localize("AI 编辑")).setHeading();
+        container.createEl("p", { text: localize("先测试连接，再打开笔记，选中文字让 AI 润色或精简。选区或整篇正文会发给模型服务，确认改稿后才会应用。") });
         container.createEl("p", { text: localize("支持兼容 OpenAI Chat Completions（/chat/completions）的接口。按服务文档填写地址、模型 ID 和所需的 API Key。") });
         container.createEl("p", { text: localize("AI 编辑里的「联网搜索」使用 Responses（/responses）。请选用服务商开放搜索的模型。下方的连接测试检查普通编辑。") });
         container.createEl("p", { text: localizeMessage(this.runtime.store.storageBoundaryText()) });
@@ -2317,7 +2330,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const result = connection.descEl.createDiv({ attr: { role: "status", "aria-atomic": "true" } });
         connection.addButton(button => {
             this.refreshAiTest = () => {
-                result.setText(this.aiTestMessage);
+                result.setText(localizeMessage(this.aiTestMessage));
                 button.setDisabled(this.aiTestRunning).setButtonText(this.aiTestRunning ? localize("正在测试…") : localize("测试连接"));
             };
             this.refreshAiTest();
@@ -2326,7 +2339,10 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         new Setting(container)
             .setName(localize("AI 编辑器"))
             .setDesc(localize("在笔记编辑区右键，选择用 AI 编辑选中文字或整篇文档。"))
-            .addButton((button) => button.setButtonText(localize("打开 AI 编辑器")).setCta().onClick(() => void this.runtime.openAI()));
+            .addButton((button) => button.setButtonText(localize("打开 AI 编辑器")).setCta().onClick(() => {
+                (this.app as any).setting?.close();
+                void this.runtime.openAI();
+            }));
     }
 
     private aboutSection(container: HTMLElement): void {
@@ -2337,7 +2353,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const principles = project.createEl("ul");
         for (const text of [
             "本地知识库始终由用户掌控。",
-            "发布内容以本地 Markdown 为唯一正文来源。",
+            "云端互联支持双向编辑。未分享的笔记默认私密。",
             "AI 修改必须经过用户确认。",
             "OneDrive 同步保留最新文件，同一修改时间以云端为准。",
             "项目将以公益和开源方向持续维护。",
@@ -2345,7 +2361,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
 
         const mainSite = container.createDiv({ cls: "smartmd-about-section" });
         new Setting(mainSite).setClass("smartmd-settings-subheading").setName(localize("SmartKeep 主站")).setHeading();
-        mainSite.createEl("p", { text: localize("SmartKeep 是一个智能书签管理工具，可以帮助用户分类保存网页、整理资料、管理公开分享链接，并逐步形成个人网络知识入口。SmartKeep 负责书签和账号授权，SmartMD 负责 Markdown 发布，两个站点不会自动读取彼此的私人内容。") });
+        mainSite.createEl("p", { text: localize("SmartKeep 可以管理书签和知识笔记。开启云端互联后，本库与 SmartKeep 双向同步。使用「分享发布」时，发布内容由本地 Markdown 更新。") });
         mainSite.createEl("button", { text: localize("访问 SmartKeep"), cls: "mod-cta" }).onclick = () => window.open(SMARTMD_PUBLISH_SITES[this.runtime.smartkeepAuth.preferredRegion()].mainUrl, "_blank");
 
         const contact = container.createDiv({ cls: "smartmd-about-section" });

@@ -1210,3 +1210,17 @@ input.smartmd-microsoft-address[hidden] { display: none; }
     .smartmd-connect .mod-cta { width: 100%; }
     .smartmd-connect ul { gap: 10px; padding: 12px; }
 }
+
+.is-mobile .smartmd-ai-model-setting .setting-item-control,
+.is-mobile .smartmd-ai-model-field {
+    width: 100%;
+    min-width: 0;
+}
+
+.smartmd-conflict-version {
+    max-height: min(30vh, 20rem);
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+}

@@ -189,11 +189,12 @@ export class LibraryControls {
         }
         if (s) {
             const info = new Setting(container).setClass("smartmd-keep-state").setName(sync.summary);
+            info.nameEl.setAttribute("role", "status");
             const meta = info.descEl.createDiv();
             meta.setText(["smartkeep." + s.site, s.lastSync ? localize("上次完整同步 {0}",new Date(s.lastSync).toLocaleString()) : ""].filter(Boolean).join(" · "));
             if (sync.guidance) info.descEl.createDiv({text:sync.guidance,cls:"smartmd-keep-guide"});
             const label = s.publication ? localize("核对结果") : s.paused
-                ? localize(sync.firstSync ? "预览并启用" : "预览并恢复") : localize("立即更新");
+                ? localize(sync.firstSync ? "预览并启用" : "预览并恢复") : localize(sync.canRetry ? "重试同步" : "立即更新");
             info.addButton(b => b.setButtonText(label).setCta().setDisabled(sync.busy)
                 .onClick(action(() => sync.run(message => this.confirm(message)))));
             if (s.paused && !s.publication) info.addButton(b=>b.setButtonText(localize("仅刷新分享"))
@@ -202,11 +203,14 @@ export class LibraryControls {
             if (s.usage && s.usage.limit_bytes > 0) {
                 const size = (bytes:number) => bytes < 1024 ? bytes + " B" : bytes < 1048576 ?
                     (bytes/1024).toFixed(1) + " KiB" : +(bytes/1048576).toFixed(2) + " MiB";
+                const reserved = s.usage.reserved_bytes || 0;
+                const available = Math.max(0, s.usage.limit_bytes - s.usage.used_bytes - reserved);
                 const usage = new Setting(container).setName(localize("笔记、图片及附件"))
-                    .setDesc(localize("上次预检已用 ") + size(s.usage.used_bytes) + " / " + size(s.usage.limit_bytes));
+                    .setDesc(localize("上次预检已用 ") + size(s.usage.used_bytes) + " / " + size(s.usage.limit_bytes) +
+                        (reserved ? localize(" · 预留 {0}", size(reserved)) : "") + localize(" · 可用 {0}", size(available)));
                 const bar = usage.controlEl.createEl("progress", {cls:"smartmd-keep-usage"});
                 bar.max = s.usage.limit_bytes;
-                bar.value = s.usage.used_bytes;
+                bar.value = s.usage.used_bytes + reserved;
                 bar.setAttribute("aria-label",usage.descEl.textContent || "");
             }
         }
@@ -267,7 +271,7 @@ export class LibraryControls {
                     for (const [label,body] of [[localize("本地"),local],["SmartKeep",cloud]]) {
                         new Setting(modal.contentEl).setName(label).addButton(button=>button.setButtonText(localize("复制正文"))
                             .onClick(()=>void navigator.clipboard.writeText(body).catch(report)));
-                        modal.contentEl.createEl("pre",{text:body}).style.whiteSpace = "pre-wrap";
+                        modal.contentEl.createEl("pre",{text:body,cls:"smartmd-conflict-version",attr:{tabindex:"0","aria-label":label}});
                     }
                     const merge = modal.contentEl.createEl("textarea");
                     merge.value = local;
@@ -287,6 +291,7 @@ export class LibraryControls {
                             if (merge.hidden) {
                                 merge.hidden = false;
                                 merge.focus();
+                                merge.scrollIntoView({block:"nearest"});
                                 b.setButtonText(localize("同步合并稿"));
                             } else submit(localize("同步合并稿"),merge.value);
                         }));
