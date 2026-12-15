@@ -27,7 +27,7 @@ function stillImage(bytes: Uint8Array, type: string): boolean {
     return false;
 }
 
-export async function compressPicture(source: ArrayBuffer, path: string): Promise<ArrayBuffer> {
+export async function compressPicture(source: ArrayBuffer, path: string, pixelLimit = Infinity): Promise<ArrayBuffer> {
     const mime = pictureMime(path);
     const input = new Uint8Array(source);
     if (!mime || source.byteLength<12 || source.byteLength>maxPictureInput || !stillImage(input,mime))
@@ -37,7 +37,7 @@ export async function compressPicture(source: ArrayBuffer, path: string): Promis
     try {
         const ctx = canvas.getContext("2d");
         if (!ctx || !picture.width || !picture.height) throw new Error("Image unavailable");
-        let scale = Math.min(1,2048/Math.max(picture.width,picture.height));
+        let scale = Math.min(1,2048/Math.max(picture.width,picture.height),Math.sqrt(pixelLimit/(picture.width*picture.height)));
         for (let attempt=0;attempt<6;attempt++,scale*=0.78) {
             canvas.width = Math.max(1,Math.round(picture.width*scale));
             canvas.height = Math.max(1,Math.round(picture.height*scale));

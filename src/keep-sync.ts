@@ -906,7 +906,7 @@ export class KeepSync {
         return preflight;
     }
 
-    private async normalizePicture(s:KeepLibrary,bytes:ArrayBuffer,path:string,sourceHash:string) {
+    private async normalizePicture(s:KeepLibrary,bytes:ArrayBuffer,path:string,sourceHash:string,retryPng=false) {
         this.guard(s);
         const mime = pictureMime(path);
         if (!mime || s.paused || s.mode!=="B" || await sha256Bytes(bytes)===sourceHash)
@@ -915,6 +915,7 @@ export class KeepSync {
         try {
             result = await this.api.call(s,"/images/normalize","POST",{bytes,mime});
         } catch (error) {
+            if (retryPng && mime==="image/png" && error instanceof KeepError && error.status===422) return null;
             if (error instanceof KeepError && [413,415,422].includes(error.status))
                 throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图");
             throw error;
@@ -1255,7 +1256,17 @@ export class KeepSync {
                 requests++;
                 s.pictureCursor=path;
                 try {
-                    const normalized = await this.normalizePicture(s,bytes,path,sourceHash);
+                    let normalized = await this.normalizePicture(s,bytes,path,sourceHash,requests<48);
+                    if (!normalized) {
+                        // Server PNG filters can expand a compact canvas encoding. Bound worst-case RGBA plus scanlines.
+                        this.guard(s);
+                        let smaller;
+                        try { smaller = await compressPicture(source,path,500_000); }
+                        catch { throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图"); }
+                        requests++;
+                        normalized = await this.normalizePicture(s,smaller,path,sourceHash);
+                        if (!normalized) throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图");
+                    }
                     cached+=normalized.bytes.byteLength;
                     pictures.set(path,normalized);
                     return normalized.bytes;
