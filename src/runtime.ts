@@ -137,7 +137,7 @@ export class SmartMDRuntime {
         else await this.oneDrive.manualSync();
     }
 
-    openSettingsTab(page?: "home" | "publish" | "onedrive" | "external" | "ai" | "about"): void {
+    openSettingsTab(page?: "home" | "publish" | "traditional" | "onedrive" | "external" | "ai" | "about"): void {
         const doOpen = () => {
             try {
                 const setting = (this.app as any).setting;
@@ -244,7 +244,7 @@ export class SmartMDRuntime {
         // SmartKeep's identity provider has not yet allowlisted the SmartMD callback.
         const onPublishingAuth = (params: Record<string, string>) => {
             void this.smartkeepAuth.completeSignIn(params).then(() => {
-                this.openSettingsTab("publish");
+                this.openSettingsTab("traditional");
             });
         };
         this.plugin.registerObsidianProtocolHandler("smartkeep-connect-auth", onPublishingAuth);
@@ -364,17 +364,18 @@ export class SmartMDRuntime {
                 const file = this.app.workspace.getActiveFile();
                 if (!file || file.extension.toLowerCase() !== "md") return false;
                 if (!checking) {
-                    if (this.keep.state) this.libraryControls.publish({kind:"note",path:file.path});
-                    else if (this.publish.spaces().length) void this.publish.publishFile(file);
-                    else this.openSettingsTab("publish");
+                    if (this.keep.retired) this.openSettingsTab("publish");
+                    else if (this.keep.state) this.libraryControls.publish({kind:"note",path:file.path});
+                    else if (this.isSmartKeepSignedIn()) void this.publish.publishFile(file);
+                    else this.openSettingsTab("traditional");
                 }
                 return true;
             },
         });
         addCommand({
             id: "suite-open-publish-manager",
-            name: localize("打开云端发布管理"),
-            callback: () => this.openSettingsTab("publish"),
+            name: localize("管理传统发布"),
+            callback: () => this.openSettingsTab("traditional"),
         });
         if (this.supportsOneDrive) {
             addCommand({
@@ -423,6 +424,7 @@ export class SmartMDRuntime {
         }));
         this.plugin.registerEvent(this.app.workspace.on("file-menu", (menu: Menu, file) => {
             if (this.keep.state && (file instanceof TFolder || (file instanceof TFile && file.extension.toLowerCase() === "md"))) {
+                if (this.keep.retired) return;
                 const state = this.keep.state;
                 const kind = file instanceof TFolder ? "folder" : "note";
                 const direct = state.releases.find(r=>r.path===file.path && r.kind===kind);
@@ -448,11 +450,15 @@ export class SmartMDRuntime {
                     .onClick(() => void this.libraryControls.feedback(file.path).catch(report)));
                 return;
             }
-            if (!this.keep.state && !this.publish.spaces().length &&
+            if (!this.keep.state &&
                 (file instanceof TFolder || (file instanceof TFile && file.extension.toLowerCase()==="md"))) {
-                menu.addItem(item => item.setTitle(localize("连接 SmartKeep 后发布")).setIcon("cloud-upload")
+                menu.addItem(item => item.setTitle(localize("连接 SmartKeep 同步与发布")).setIcon("cloud-upload")
                     .onClick(() => this.openSettingsTab("publish")));
-                return;
+                if (!this.isSmartKeepSignedIn()) {
+                    menu.addItem(item => item.setTitle(localize("传统发布")).setIcon("globe")
+                        .onClick(() => this.openSettingsTab("traditional")));
+                    return;
+                }
             }
             if ((file instanceof TFile || file instanceof TFolder) && this.publish.publishedLink(file.path)) {
                 this.suppressDuplicatePublishItems(menu);
@@ -468,13 +474,13 @@ export class SmartMDRuntime {
             }
             if (file instanceof TFile && file.extension.toLowerCase() === "md") {
                 menu.addItem((item) => item
-                    .setTitle(localize("发布到 SmartMD"))
+                    .setTitle(localize("传统发布"))
                     .setIcon("cloud-upload")
                     .onClick(() => void this.publish.publishFile(file)));
             }
             if (file instanceof TFolder) {
                 menu.addItem((item) => item
-                    .setTitle(localize("发布此文件夹"))
+                    .setTitle(localize("传统发布此文件夹"))
                     .setIcon("cloud-upload")
                     .onClick(() => void this.publish.publishFolder(file)));
             }
@@ -943,7 +949,7 @@ export class SmartMDRuntime {
 }
 
 export class SmartMDSettingsTab extends PluginSettingTab {
-    private activePage: "home" | "publish" | "onedrive" | "external" | "ai" | "about" = "home";
+    private activePage: "home" | "publish" | "traditional" | "onedrive" | "external" | "ai" | "about" = "home";
     private refreshFrame = 0;
     private stateSignature = "";
     private aiKeySave: Promise<{ address: string; saved: boolean } | null> = Promise.resolve(null);
@@ -978,7 +984,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         (plugin as any).register?.(unsubscribe);
     }
 
-    setActivePage(page: "home" | "publish" | "onedrive" | "external" | "ai" | "about"): void {
+    setActivePage(page: "home" | "publish" | "traditional" | "onedrive" | "external" | "ai" | "about"): void {
         this.activePage = page;
         if (this.containerEl.isConnected) {
             this.display();
@@ -1006,7 +1012,8 @@ export class SmartMDSettingsTab extends PluginSettingTab {
 
         const content = containerEl.createDiv({ cls: "smartmd-settings-content" });
         if (this.activePage === "home") this.homeSection(content);
-        else if (this.activePage === "publish") this.publishSection(content);
+        else if (this.activePage === "publish") this.runtime.libraryControls.render(content, () => this.display());
+        else if (this.activePage === "traditional") this.publishSection(content);
         else if (this.activePage === "onedrive" && this.runtime.supportsOneDrive)
             this.oneDriveSection(content, filesOpen, recoveryDetails?.open ?? false);
         else if (this.activePage === "external" && this.runtime.supportsExternalFolderSync) this.externalSection(content);
@@ -1086,6 +1093,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         if (this.runtime.supportsOneDrive) {
             tabs.push({ id: "onedrive", label: "OneDrive" });
         }
+        tabs.push({ id: "traditional", label: localize("传统发布") });
         if (this.runtime.supportsExternalFolderSync) {
             tabs.push({ id: "external", label: localize("外部文件夹") });
         }
@@ -1104,9 +1112,9 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             button.addEventListener("click", () => {
                 this.activePage = tab.id;
                 this.display();
-                if (tab.id === "publish" && this.runtime.isSmartKeepSignedIn()) {
+                if (tab.id === "traditional" && this.runtime.isSmartKeepSignedIn()) {
                     void this.runtime.publish.refreshSpaces().then(() => {
-                        if (this.activePage === "publish" && this.containerEl.isConnected) this.display();
+                        if (this.activePage === "traditional" && this.containerEl.isConnected) this.display();
                     });
                 }
             });
@@ -1138,8 +1146,14 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             {
                 page: "publish",
                 title: localize("SmartKeep 同步与发布"),
-                description: localize("发布 Markdown、文件夹或知识库，并管理公开访问与问题反馈。"),
-                status: this.runtime.keep.state ? localize(this.runtime.keep.state.paused ? "已暂停" : localize("双向同步")) : localize("连接 SmartKeep"),
+                description: localize("推荐 · 双向同步，笔记默认私有，按需分享。已分享目录会自动分享新增笔记。"),
+                status: this.runtime.keep.state ? localize(this.runtime.keep.retired || this.runtime.keep.state.paused ? "已暂停" : "双向同步") : localize("连接 SmartKeep"),
+            },
+            {
+                page: "traditional",
+                title: localize("传统发布"),
+                description: localize("无需开启同步，可搭配 OneDrive。所有知识库共用 3 个发布空间。"),
+                status: this.runtime.keep.state ? localize("已暂停") : this.runtime.isSmartKeepSignedIn() ? localize("管理") : localize("登录 SmartMD"),
             },
             {
                 page: "ai",
@@ -1257,17 +1271,17 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const signedIn = this.runtime.isSmartKeepSignedIn();
         const auth = this.runtime.smartkeepAuth;
         const region = signedIn ? auth.activeRegion() : auth.preferredRegion();
-        this.runtime.libraryControls.render(container,()=>this.display());
-        const legacy = container.createEl("details");
-        legacy.createEl("summary",{text:localize("旧版独立发布 · 管理原有空间")});
-        legacy.open = !this.runtime.keep.state && this.runtime.publish.spaces().length > 0;
-        container = legacy;
+        const connected = !!this.runtime.keep.state;
+        container.createEl("h2", { text: localize("传统发布") });
+        container.createEl("p", { text: connected
+            ? localize("已连接 SmartKeep，传统发布已暂停。原链接仍有效，可管理和撤回。断开后请重新确认发布范围。")
+            : localize("无需开启同步，可搭配 OneDrive。所有知识库共用 3 个发布空间。") });
         container.createEl("p", { text: localize("SmartMD 只保留最新版 Markdown 和问题反馈，不保存本地图片或正文历史版本。公开链接会自动保存到 SmartKeep，密码内容不会生成书签。") });
         new Setting(container)
             .setName(signedIn ? localize("发布账号：{0}", local.smartkeepAccountName) : localize("发布账号：尚未登录"))
             .setDesc(signedIn
                 ? localize("该 SmartKeep 账号用于确认发布内容所有者、管理问题反馈和保存公开发布链接。")
-                : localize("用于管理旧版发布空间。新同步无需在此登录。"))
+                : localize("使用 SmartKeep 账号登录传统发布，无需连接同步。"))
             .addButton((button) => button
                 .setButtonText(signedIn ? localize("退出") : localize("登录 SmartMD"))
                 .setCta()
@@ -1296,7 +1310,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             text: localize("发布当前文档"),
             attr: { type: "button" },
         });
-        pubCurrentBtn.disabled = this.runtime.publish.hasBlockingFailure();
+        pubCurrentBtn.disabled = connected || !signedIn || this.runtime.publish.hasBlockingFailure();
         pubCurrentBtn.addEventListener("click", () => {
             const file = this.app.workspace.getActiveFile();
             if (file?.extension.toLowerCase() === "md") void this.runtime.publish.publishFile(file);
@@ -1306,7 +1320,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             text: localize("发布整个知识库"),
             attr: { type: "button" },
         });
-        pubVaultBtn.disabled = this.runtime.publish.hasBlockingFailure();
+        pubVaultBtn.disabled = connected || !signedIn || this.runtime.publish.hasBlockingFailure();
         pubVaultBtn.addEventListener("click", () => void this.runtime.publish.publishVault());
         const reconcileBtn = actions.createEl("button", {
             text: localize("重新对账"),

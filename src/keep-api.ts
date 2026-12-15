@@ -85,7 +85,7 @@ export class KeepApi {
         id(data.device_id);
         id(data.mode_epoch);
         if (!data.access_token || !data.refresh_token || !(data.expires_in > 0) ||
-            !["sync", "publish_only"].includes(data.mode)) throw new Error(localize("设备授权不完整"));
+            data.mode !== "sync") throw new Error(localize("设备授权不完整"));
         return { ...data, site, expires: Date.now() + data.expires_in * 1000 };
     }
 
@@ -98,14 +98,9 @@ export class KeepApi {
             grant_type: "authorization_code", code: params.code,
             redirect_uri: callback, code_verifier: pending.verifier
         });
-        const mode = token.mode === "sync" ? "B" : "A";
+        const mode = "B";
         const previous = this.store.settings.local.keep;
-        if (previous?.transition && previous.site === token.site && previous.library === token.library_id &&
-            previous.transition.target === token.mode && previous.epoch !== token.mode_epoch) {
-            await this.store.setSecret(secret,JSON.stringify(token));
-            return {...previous,paused:true,device:token.device_id,
-                transition:{...previous.transition,recoveryEpoch:token.mode_epoch}};
-        }
+        if (previous?.transition) throw new Error(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
         if (previous && (previous.site !== token.site || previous.library !== token.library_id ||
             previous.mode !== mode)) throw new Error(localize("请使用当前知识库和原模式重新授权"));
         if (previous && previous.epoch !== token.mode_epoch) {

@@ -42,6 +42,7 @@ export class KeepSync {
     }
 
     get state() { return this.store.settings.local.keep; }
+    get retired() { return !!this.state && (this.state.mode !== "B" || !!this.state.transition); }
 
     private guard(s: KeepLibrary) {
         if (this.stopped || this.state !== s || ((s.mode === "B" || this.store.switchingKeep) && this.driveBusy())) {
@@ -60,7 +61,7 @@ export class KeepSync {
         const watching = this.restoring;
         if (watching && [path,oldPath].some(p=>p && (p===watching.path || p.startsWith(watching.path+"/") ||
             watching.path.startsWith(p+"/")))) watching.changed = true;
-        if (!s || this.applying.has(path) || (!allowedPath(path) &&
+        if (this.retired || !s || this.applying.has(path) || (!allowedPath(path) &&
             !(event==="rename" && oldPath && (allowedPath(oldPath) ||
                 Object.values(s.moves).some(p=>p===oldPath || p.startsWith(oldPath+"/")))))) return;
         this.generation++;
@@ -85,7 +86,7 @@ export class KeepSync {
     }
 
     background() {
-        if (!this.state || this.state.paused || this.busy || this.stopped || this.driveRunning()) return;
+        if (this.retired || !this.state || this.state.paused || this.busy || this.stopped || this.driveRunning()) return;
         void this.run().catch(() => {});
     }
 
@@ -961,6 +962,7 @@ export class KeepSync {
     }
 
     async run(confirm?: (summary: string) => Promise<boolean>, publish?: Scope & {access?:AccessKind}) {
+        if (this.retired) throw new Error(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
         const original = this.state;
         try {
             return await this.runPass(confirm,publish);
