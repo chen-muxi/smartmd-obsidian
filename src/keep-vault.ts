@@ -1,10 +1,13 @@
+import { compressPicture, maxPictureInput, pictureMime } from "./keep-image";
 import { localize } from "./localization";
 import { App, MarkdownView, Platform, TFile, TFolder } from "obsidian";
 import { findLocalImages, isRemoteImage, sha256Bytes, sha256Text } from "./core";
 import { newId } from "./types";
 
+export class PictureRejected extends Error {}
 export type Scope = { path: string; kind: "note" | "folder" | "vault" };
-export type Item = { key: string; path: string; hash: string; bytes: number; kind: "note" | "attachment" | "folder" };
+// hash/bytes describe the cloud copy. Only the originating device holds localHash.
+export type Item = { localHash?: string; key: string; path: string; hash: string; bytes: number; kind: "note" | "attachment" | "folder" };
 export type Binding = Item & { revision: string; removed?: boolean; asset?: string };
 export type AccessKind = "protected" | "public";
 export type PublishRange = Scope & { access?:AccessKind; id: string; revision: string; url: string; paused: boolean };
@@ -23,6 +26,8 @@ export interface KeepLibrary {
     archives?: { id:string; path:string }[];
     deleted: string[];
     moves: Record<string, string>;
+    pictureCursor?:string;
+    pendingImages?:Record<string,{path:string;hash:string;localHash:string;asset:string;base?:string}>;
     pendingKeys: Record<string, string>;
     lastSync?: number;
     conflicts?: string[];
@@ -40,7 +45,7 @@ export function contains(scope: Scope, path: string): boolean {
     return path.startsWith(scope.path + "/");
 }
 
-function supportedAttachment(path: string): boolean {
+function readableLegacyAttachment(path: string): boolean {
     return /\.(png|jpe?g|gif|webp|svg|pdf|canvas|bmp|avif|mp3|mp4|wav|ogg|webm)$/i.test(path);
 }
 
@@ -61,16 +66,25 @@ export function heldPaths(s:KeepLibrary) {
 }
 
 export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], held: (path: string) => boolean,
-                                publishing?: Scope) {
+                                publishing?: Scope,
+                                normalize?: (content:ArrayBuffer,path:string,sourceHash:string)=>Promise<ArrayBuffer>) {
     const dependencies = new Set<string>();
+    const references = new Map<string,string[]>();
     const items: Item[] = [];
     const skipped: string[] = [];
+    const reasons = new Map<string,string>();
+    const excluded = new Set<string>();
+    function skip(path:string,reason:string,onlyLocal=false) {
+        skipped.push(path);
+        reasons.set(path,reason);
+        if (onlyLocal) excluded.add(path);
+    }
     const files = app.vault.getFiles();
     const paths = new Set<string>();
     const previous = new Map(state.bindings.filter(b => !b.removed).map(b => [state.moves[b.key] || b.path, b]));
     const blocked = heldPaths(state);
     const include = (path: string) => !blocked(path) && scopes.some(scope => contains(scope, path));
-    const append = (path: string, kind: Item["kind"], hash: string, bytes: number) => {
+    const append = (path: string, kind: Item["kind"], hash: string, bytes: number, localHash?:string) => {
         const canonical = path.normalize("NFC").toLowerCase();
         if (paths.has(canonical)) throw new Error("存在大小写或 Unicode 同名冲突：" + path);
         paths.add(canonical);
@@ -78,7 +92,7 @@ export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], h
         if (old && state.deleted.includes(old.key)) throw new Error("同名文件的来源已删除：" + path);
         const slot = "path:" + path;
         const key = old?.key || (state.pendingKeys[slot] ||= newId("source"));
-        items.push({ path, kind, hash, bytes, key });
+        items.push({ path, kind, hash, bytes, key, ...(localHash ? {localHash} : {}) });
     };
     const attachments = new Set<TFile>();
     for (const file of files) {
@@ -97,6 +111,22 @@ export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], h
             continue;
         }
         const text = await app.vault.read(file);
+        const decodedText = state.mode==="B" ? text.replace(/%([0-9a-f]{2})/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)))
+            .replace(/&#(x[\da-f]+|\d+);?/gi,(_,n:string)=>String.fromCharCode(/^x/i.test(n)?parseInt(n.slice(1),16):Number(n)))
+            .replace(/&colon;/gi,":").replace(/&sol;/gi,"/").replace(/[\r\n\t]/g,"") : "";
+        if (state.mode==="B" && (text.includes("\0") || /^%PDF-\d/.test(text) ||
+            /data:(?:[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[^\s,]*)?|;[^\s,]*base64),/i.test(decodedText))) {
+            skip(file.path,"正文含内嵌文件，请改用本地图片引用或公网链接");
+            continue;
+        }
+        if (state.mode==="B") {
+            const targets:string[] = [];
+            for (const ref of findLocalImages(text)) {
+                const target = app.metadataCache.getFirstLinkpathDest(ref,file.path);
+                if (target && pictureMime(target.path)) targets.push(target.path);
+            }
+            if (targets.length) references.set(file.path,targets);
+        }
         if (publishing && state.mode==="B" && contains(publishing,file.path)) {
             const cache = app.metadataCache.getFileCache?.(file);
             const refs = new Set([...findLocalImages(text), ...(cache?.embeds || []).map(e=>e.link),
@@ -124,13 +154,46 @@ export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], h
         }
         append(file.path, "note", await sha256Text(text), new TextEncoder().encode(text).length);
     }
-    for (const file of attachments) {
-        if (!supportedAttachment(file.path)) {
-            skipped.push(file.path);
+    const queue = Array.from(attachments);
+    if (normalize && state.pictureCursor) {
+        const start = queue.findIndex(file=>file.path===state.pictureCursor)+1;
+        if (start) queue.push(...queue.splice(0,start));
+    }
+    for (const file of queue) {
+        if (!pictureMime(file.path)) {
+            skip(file.path,"仅保留在本机，不支持该文件类型",true);
+            continue;
+        }
+        if (file.stat?.size>maxPictureInput) {
+            skip(file.path,"原图过大，请先在本机缩小图片");
             continue;
         }
         const content = await app.vault.readBinary(file);
-        append(file.path, "attachment", await sha256Bytes(content), content.byteLength);
+        const localHash = await sha256Bytes(content);
+        const old = previous.get(file.path);
+        if (old?.kind==="attachment" && old.path===file.path && (old.localHash || old.hash)===localHash) {
+            append(file.path,"attachment",old.hash,old.bytes,old.localHash);
+            continue;
+        }
+        const path = file.path;
+        let compressed: ArrayBuffer;
+        try {
+            compressed = normalize ? await normalize(content,path,localHash) : await compressPicture(content,path);
+        } catch (error) {
+            if (normalize && !(error instanceof PictureRejected)) throw error;
+            skip(path,normalize ? (error as Error).message : "静态图片压缩失败或格式不符，未上传原图");
+            continue;
+        }
+        if (file.path!==path) throw new Error(localize("图片已变化，请重新同步"));
+        append(path,"attachment",await sha256Bytes(compressed),compressed.byteLength,localHash);
+    }
+    // Don't attach an outdated asset to a note while its replacement is queued.
+    for (let i=items.length-1;i>=0;i--) {
+        const item = items[i];
+        if (item.kind==="note" && references.get(item.path)?.some(path=>reasons.has(path))) {
+            skip(item.path,"等待引用的图片完成压缩或同步");
+            items.splice(i,1);
+        }
     }
     for (const folder of app.vault.getAllLoadedFiles()) {
         if (!(folder instanceof TFolder) || !allowedPath(folder.path) || blocked(folder.path)) continue;
@@ -139,9 +202,9 @@ export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], h
             append(folder.path, "folder", "", 0);
         }
     }
-    const blocking = publishing && skipped.find(path=>state.mode==="A" || contains(publishing,path) || dependencies.has(path));
+    const blocking = publishing && skipped.find(path=>state.mode==="A" || (contains(publishing,path) && !excluded.has(path)) || dependencies.has(path));
     if (blocking) throw new Error(localize("请先处理待确认稿或不支持的附件：") + blocking);
-    return { items, skipped };
+    return { items, skipped, reasons, excluded };
 }
 
 export class DivergedNote extends Error {}
@@ -181,7 +244,7 @@ export async function applyRemote(app: App, state: KeepLibrary, entry: Binding,
         return;
     }
     if ((entry.kind === "note") !== /\.md$/i.test(entry.path) ||
-        (entry.kind === "attachment" && !supportedAttachment(entry.path))) throw new Error("笔记或附件类型错误");
+        (entry.kind === "attachment" && !readableLegacyAttachment(entry.path))) throw new Error("笔记或附件类型错误");
     if (local && !(local instanceof TFile)) throw new Error("文件路径冲突：" + path);
     if (entry.removed && (!old || !local)) return;
     if (entry.removed && state.deleted.includes(entry.key)) throw new Error("删除后出现同名文件：" + path);
@@ -198,6 +261,7 @@ export async function applyRemote(app: App, state: KeepLibrary, entry: Binding,
             const saved = entry.kind==="note" ? new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(original) : "";
             const editors = () => app.workspace.getLeavesOfType("markdown").flatMap(({view}) =>
                 view instanceof MarkdownView && view.file===local ? [view.editor.getValue()] : []);
+            if (entry.kind==="attachment" && old.localHash===hash) throw new DivergedAsset("保留本地原图");
             if (hash!==old.hash) {
                 if (!preserve || entry.kind!=="note") throw new Error("保留两端版本，请核对冲突：" + path);
                 await preserve(original);
@@ -224,12 +288,16 @@ export async function applyRemote(app: App, state: KeepLibrary, entry: Binding,
             }
         }
         const hash = await sha256Bytes(await vault.readBinary(local));
-        if (!entry.removed && hash === entry.hash && path === entry.path && old && !old.removed) return;
+        if (!entry.removed && entry.kind==="attachment" && old && !old.removed &&
+            old.localHash===hash && old.hash===entry.hash) {
+            // A cloud echo or rename of our compressed copy must not replace the local original.
+            entry.localHash = hash;
+        } else if (!entry.removed && hash === entry.hash && path === entry.path && old && !old.removed) return;
         if (old && !old.removed && !entry.removed && entry.kind === "note" && path === entry.path && hash !== old.hash)
             throw new DivergedNote("保留两端版本，请核对冲突：" + path);
-        if (entry.kind==="attachment" && old && !old.removed && !entry.removed && entry.hash!==hash)
+        if (entry.kind==="attachment" && old && !old.removed && !entry.removed && entry.hash!==hash && entry.localHash!==hash)
             throw new DivergedAsset("附件内容已变化，请保留两端版本：" + path);
-        if (!old || old.removed || hash !== old.hash) throw new Error("保留两端版本，请核对冲突：" + path);
+        if (!old || old.removed || (hash !== old.hash && entry.localHash!==hash)) throw new Error("保留两端版本，请核对冲突：" + path);
     } else if (old && !old.removed && !restored) throw new Error("原文件暂时缺失：" + path);
     if (!data) throw new Error("缺少文件内容");
     if (entry.path !== path && vault.getAbstractFileByPath(entry.path)) throw new Error("目标位置已有文件");

@@ -185,7 +185,18 @@ export class KeepApi {
             await beforeSend();
             if (!valid(token) || this.store.settings.local.keep!==state) throw new Error(localize("库授权已改变"));
         }
-        return json(base(state.site) + "/libraries/" + id(state.library) + path, method, body, headers);
+        const url = base(state.site) + "/libraries/" + id(state.library) + path;
+        if (path==="/images/normalize") {
+            const input = body as { mime:string; bytes:ArrayBuffer };
+            if (method!=="POST" || state.mode!=="B" || state.paused ||
+                !["image/png","image/jpeg","image/webp"].includes(input.mime)) throw new Error(localize("请先启用同步"));
+            const response = await requestUrl({url,method,headers,contentType:input.mime,body:input.bytes,throw:false});
+            if (response.status!==200) throw new KeepError(response.status,"IMAGE_NORMALIZATION_FAILED");
+            const fields = new Map(Object.entries(response.headers).map(([k,v])=>[k.toLowerCase(),v]));
+            return { bytes:response.arrayBuffer, sha256:fields.get("x-image-sha256"),
+                mime:fields.get("content-type")?.split(";")[0], proof:fields.get("x-image-proof") };
+        }
+        return json(url,method,body,headers);
     }
 
     async receipt(state:KeepLibrary, key:string, action:"publish"|"access"|"unpublish"|"mode_transition", digest?:string) {

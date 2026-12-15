@@ -150,8 +150,8 @@ export class LibraryControls {
         const rows = new Map<string,string>();
         const matched: string[] = [];
         for (const path of scan.skipped) {
-            rows.set(path, localize(!allowedPath(path) ? "路径或名称不支持" :
-                path.toLowerCase().endsWith(".md") ? "AI 改稿待确认" : "附件格式不支持"));
+            rows.set(path, localize(scan.reasons.get(path) || (!allowedPath(path) ? "路径或名称不支持" :
+                path.toLowerCase().endsWith(".md") ? "AI 改稿待确认" : "附件格式不支持")));
         }
         for (const item of scan.items) {
             if (item.kind==="folder") continue;
@@ -241,7 +241,7 @@ export class LibraryControls {
             intro.createEl("p", { text: localize("云端互联会把本地知识库和 SmartKeep 的「知识笔记」双向同步。在 Obsidian 或 SmartKeep 网页上修改，其他已连接的设备也会更新。") });
             const benefits = intro.createEl("ul");
             for (const [icon, title, detail] of [
-                ["cloud", localize("免费使用 200 MiB 云空间"), localize("笔记正文、图片和附件共用账号额度。公网图片只保留链接，不会另存一份。")],
+                ["cloud", localize("免费使用 200 MiB 云空间"), localize("仅同步笔记和压缩后的静态 JPG、PNG、WebP 图片。原图、视频和其他附件留在本机。公网图片只保留链接。")],
                 ["link", localize("分享链接，按需设置提取码"), localize("可分享单篇笔记或整个文件夹，不受「分享发布」3 个空间的限制。")],
                 ["message-circle", localize("读者订阅更新，你在两端查看意见"), localize("更新笔记后，读者用原链接就能看新版。你可以在 Obsidian 和 SmartKeep 查看读者意见。")],
             ]) {
@@ -274,6 +274,7 @@ export class LibraryControls {
             if (s.paused && !s.publication) info.addButton(b=>b.setButtonText(localize("仅刷新分享"))
                 .setDisabled(sync.busy).onClick(action(()=>sync.refreshSharing())));
             if (!s.paused) info.addButton(b => b.setButtonText(localize("暂停")).setDisabled(sync.busy).onClick(action(() => sync.pause())));
+            info.descEl.createDiv({text:localize("原图留在本机，其他设备只收到压缩图片。视频、音频、文档附件等不上传。")});
             const scan = sync.lastScan(s);
             if (scan) {
                 const count = scan.items.filter(item=>item.kind!=="folder").length;
@@ -286,7 +287,7 @@ export class LibraryControls {
                     (bytes/1024).toFixed(1) + " KiB" : +(bytes/1048576).toFixed(2) + " MiB";
                 const reserved = s.usage.reserved_bytes || 0;
                 const available = Math.max(0, s.usage.limit_bytes - s.usage.used_bytes - reserved);
-                const usage = new Setting(container).setName(localize("笔记、图片及附件"))
+                const usage = new Setting(container).setName(localize("笔记与压缩图片"))
                     .setDesc(localize("上次查询已用 ") + size(s.usage.used_bytes) + " / " + size(s.usage.limit_bytes) +
                         (reserved ? localize(" · 预留 {0}", size(reserved)) : "") + localize(" · 可用 {0}", size(available)));
                 const bar = usage.controlEl.createEl("progress", {cls:"smartmd-keep-usage"});

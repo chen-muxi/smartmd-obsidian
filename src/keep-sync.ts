@@ -1,9 +1,10 @@
+import { compressPicture, pictureMime } from "./keep-image";
 import { localize } from "./localization";
 import { App, MarkdownView, requestUrl, TFile, TFolder } from "obsidian";
 import { SmartMDStore, sha256Bytes, sha256Text, findLocalImages, isRemoteImage } from "./core";
 import { id, KeepApi, KeepError } from "./keep-api";
 import { newId } from "./types";
-import { allowedPath, KeepRecovery, applyRemote, DivergedNote, DivergedAsset, heldPaths, AccessKind, Binding, contains, inventory, Item, KeepLibrary, Scope } from "./keep-vault";
+import { PictureRejected, allowedPath, KeepRecovery, applyRemote, DivergedNote, DivergedAsset, heldPaths, AccessKind, Binding, contains, inventory, Item, KeepLibrary, Scope } from "./keep-vault";
 
 type ConflictPreview = {
     binding: Binding; file:TFile; path:string; local:string; cloud:string; revision:string;
@@ -37,7 +38,7 @@ export class KeepSync {
 
     private queued = false;
     private incomplete = false;
-    private scan?: { state: KeepLibrary; items: Item[]; skipped: string[] };
+    private scan?: { state: KeepLibrary } & Awaited<ReturnType<typeof inventory>>;
 
     lastScan(s: KeepLibrary) {
         return this.scan?.state === s ? this.scan : undefined;
@@ -425,7 +426,7 @@ export class KeepSync {
                 const existing = vault.getAbstractFileByPath(b.path);
                 if (existing) {
                     if (b.kind==="folder" ? !(existing instanceof TFolder) :
-                        !(existing instanceof TFile) || await sha256Bytes(await vault.readBinary(existing))!==b.hash)
+                        !(existing instanceof TFile) || ![b.hash,b.localHash].includes(await sha256Bytes(await vault.readBinary(existing))))
                         throw new Error("已有不同内容，已停止恢复："+b.path);
                     continue;
                 }
@@ -442,11 +443,13 @@ export class KeepSync {
             const paths = new Set(affected.map(b=>b.path));
             const watch = this.restoring = {path:root.path,changed:false};
             const checked = new Map<string,TFolder|TFile>();
+            const restoredCopies:Binding[] = [];
             for (const b of affected) {
                 const file = vault.getAbstractFileByPath(b.path);
                 if (s.moves[b.key] || this.held(b.path) || (b.kind==="folder" ? !(file instanceof TFolder) :
-                    !(file instanceof TFile) || await sha256Bytes(await vault.readBinary(file))!==b.hash))
+                    !(file instanceof TFile) || ![b.hash,b.localHash].includes(await sha256Bytes(await vault.readBinary(file)))))
                     throw new Error("恢复内容已变化："+b.path);
+                if (b.localHash && file instanceof TFile && await sha256Bytes(await vault.readBinary(file))===b.hash) restoredCopies.push(b);
                 checked.set(b.path,file as TFolder|TFile);
             }
             this.guard(s);
@@ -455,6 +458,7 @@ export class KeepSync {
                 (root.kind==="folder" && vault.getAllLoadedFiles().some(file=>
                     file.path.startsWith(root.path+"/") && !paths.has(file.path))))
                 throw new Error("恢复核对期间文件发生变化，仍暂停此项同步");
+            for (const b of restoredCopies) delete b.localHash;
             const done = new Set(affected.map(b=>b.key));
             s.deleted = s.deleted.filter(key=>!done.has(key));
             this.status = "已从 SmartKeep 恢复到本机："+root.path;
@@ -827,6 +831,23 @@ export class KeepSync {
         this.applying.add(path);
         try {
             this.guard(s);
+            const receipt = s.pendingImages?.["image:"+key];
+            if (receipt && !removed && next.kind==="attachment" && next.asset===receipt.asset &&
+                next.path===receipt.path && next.hash===receipt.hash && next.hash!==receipt.localHash &&
+                old?.revision===receipt.base && (old ? !old.removed && old.kind==="attachment" : s.pendingKeys["path:"+path]===key)) {
+                const file = this.app.vault.getAbstractFileByPath(path);
+                if (file instanceof TFile) {
+                    const digest = await sha256Bytes(await this.app.vault.readBinary(file));
+                    this.guard(s);
+                    if (digest!==receipt.localHash || file.path!==path || this.app.vault.getAbstractFileByPath(path)!==file ||
+                        s.deleted.includes(key) || s.moves[key] || this.held(path))
+                        throw new DivergedAsset("保留本地原图");
+                    next.localHash = digest;
+                    this.bind(s,next);
+                    await this.store.save();
+                    return;
+                }
+            }
             const pendingDelete = !removed && old && old.kind==="note" && s.deleted.includes(key);
             await applyRemote(this.app, s, next, data, () => {
                 this.guard(s);
@@ -854,6 +875,7 @@ export class KeepSync {
         if (s.deferred) s.deferred = s.deferred.filter(key=>key!==next.key);
         if (s.conflicts) s.conflicts = s.conflicts.filter(key=>key!==next.key);
         if (next.removed || s.moves[next.key] === next.path) delete s.moves[next.key];
+        if (s.pendingImages) delete s.pendingImages["image:"+next.key];
         delete s.pendingKeys["path:" + next.path];
         if (next.removed && s.feedbackCounts) delete s.feedbackCounts["note:"+next.key];
         if (next.removed) s.deleted = s.deleted.filter(k => k !== next.key);
@@ -884,8 +906,30 @@ export class KeepSync {
         return preflight;
     }
 
+    private async normalizePicture(s:KeepLibrary,bytes:ArrayBuffer,path:string,sourceHash:string) {
+        this.guard(s);
+        const mime = pictureMime(path);
+        if (!mime || s.paused || s.mode!=="B" || await sha256Bytes(bytes)===sourceHash)
+            throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图");
+        let result;
+        try {
+            result = await this.api.call(s,"/images/normalize","POST",{bytes,mime});
+        } catch (error) {
+            if (error instanceof KeepError && [413,415,422].includes(error.status))
+                throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图");
+            throw error;
+        }
+        this.guard(s);
+        if (result.mime!==mime || !(result.bytes instanceof ArrayBuffer) || !result.bytes.byteLength ||
+            result.bytes.byteLength>2*1024*1024 || typeof result.proof!=="string" || !/^[a-f0-9]{64}$/.test(result.proof) ||
+            await sha256Bytes(result.bytes)!==result.sha256)
+            throw new Error(localize("图片压缩回执校验失败"));
+        if (result.sha256===sourceHash) throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图");
+        return {bytes:result.bytes as ArrayBuffer, proof:result.proof as string};
+    }
+
     private async upload(s: KeepLibrary, item: Item, parentKey: string | null, preflight: string,
-                         assets: Map<string,string>, prefix = "", preparation?:string) {
+                         assets: Map<string,string>, prefix = "", preparation?:string, cached?:{bytes:ArrayBuffer;proof:string}) {
         this.guard(s);
         const old = prefix ? undefined : s.bindings.find(b => b.key === item.key);
         if (s.deleted.includes(item.key)) throw new Error("本地来源已删除，不能复用原发布身份：" + item.path);
@@ -908,12 +952,16 @@ export class KeepSync {
                 }
                 body.asset_ids = Array.from(refs);
             } else {
-                const bytes = await this.app.vault.readBinary(file);
-                if (await sha256Bytes(bytes) !== item.hash) throw new Error("附件已变化");
-                const mime = ({ png:"image/png", jpg:"image/jpeg", jpeg:"image/jpeg", gif:"image/gif",
-                    webp:"image/webp", pdf:"application/pdf" } as Record<string,string>)[file.extension.toLowerCase()] || "application/octet-stream";
+                const source = await this.app.vault.readBinary(file);
+                const mime = pictureMime(item.path);
+                if (!mime || !item.localHash || await sha256Bytes(source)!==item.localHash || file.path!==item.path)
+                    throw new Error(localize("图片已变化，请重新同步"));
+                if (!cached || item.hash===item.localHash) throw new Error(localize("图片压缩回执校验失败"));
+                const {bytes,proof} = cached;
+                if (await sha256Bytes(bytes)!==item.hash || bytes.byteLength!==item.bytes)
+                    throw new Error(localize("图片压缩回执校验失败"));
                 const ticket = await this.api.call(s, prefix + "/uploads", "POST", {
-                    source_key: item.key, size_bytes: item.bytes, sha256: item.hash, mime_type: mime,
+                    source_key: item.key, size_bytes: item.bytes, sha256: item.hash, mime_type: mime, image_proof: proof,
                     ...(s.mode==="A" && !prefix && !preparation ? {preflight_id:preflight} : {})
                 }, undefined, undefined, undefined, preparation);
                 this.guard(s);
@@ -928,6 +976,15 @@ export class KeepSync {
         this.guard(s);
         const request = await sha256Text(JSON.stringify([item.key, old?.revision, body, preparation, prefix]));
         if (s.deleted.includes(item.key) || this.held(item.path) || heldPaths(s)(item.path)) throw new Error("文件身份或发布许可已变化");
+        if (!prefix && !preparation && asset && item.localHash && s.mode==="B") {
+            (s.pendingImages ||= {})["image:"+item.key] = {
+                path:item.path,hash:item.hash,localHash:item.localHash,asset,base:old?.revision
+            };
+            await this.store.save();
+            this.guard(s);
+            if (s.deleted.includes(item.key) || this.held(item.path) || heldPaths(s)(item.path))
+                throw new Error("文件身份或发布许可已变化");
+        }
         const row = await this.api.call(s, prefix + "/objects/" + id(item.key), old ? "PATCH" : "PUT", body, old?.revision, undefined, request, preparation, s.mode==="A" ? async()=>{
             this.guard(s);
             if (this.driveRunning() || this.held(item.path) || s.deleted.includes(item.key))
@@ -1137,7 +1194,7 @@ export class KeepSync {
                 const initial = await inventory(this.app, s, s.mode === "B" ? [vaultScope] : [], this.held);
                 let summary = localize("当前库 ") + this.app.vault.getName() + " · smartkeep." + s.site;
                 if (s.mode === "B") {
-                    this.scan = {state:s, items:initial.items, skipped:initial.skipped};
+                    this.scan = {state:s, ...initial};
                     const bytes = initial.items.reduce((total, item) => total + item.bytes, 0);
                     const first = this.firstSync;
                     const remote:CloudItem[] = [];
@@ -1149,6 +1206,7 @@ export class KeepSync {
                     } while (token);
                     summary += localize("。本地 ") + initial.items.length + localize(" 项，共 ") + bytes + localize(" 字节，云端 ") +
                         remote.length + localize(" 项，跳过 ") + initial.skipped.length + localize(" 项。启用双向同步后，本地和云端同步编辑和删除，已分享目录内新增笔记自动公开。");
+                    summary += "\n" + localize("原图留在本机，其他设备只收到压缩图片。视频、音频、文档附件等不上传。");
                     if (first) {
                         const preview = await this.firstSyncPreview(initial.items,initial.skipped,remote);
                         summary += "\n\n"+preview.summary;
@@ -1183,9 +1241,35 @@ export class KeepSync {
             if (publish && (held.length || s.deferred?.length)) throw new Error(localize("发布前请核对待处理的文件或目录"));
             const scopes = s.mode === "B" ? [vaultScope] : s.releases.filter(r => !r.paused);
             this.reportPhase(localize("检查本地文件"));
-            const { items, skipped } = await inventory(this.app, s, publish && s.mode === "A" ? [publish] : scopes, this.held, publish);
+            // Limit decoded data per pass. The regular background pass picks up the remainder.
+            const pictures = new Map<string,{bytes:ArrayBuffer;proof:string}>();
+            let cached = 0, requests = 0;
+            const normalize = async(source:ArrayBuffer,path:string,sourceHash:string) => {
+                if (lib.image_policy!=="compressed-v1")
+                    throw new PictureRejected("云端尚未启用图片压缩，暂不上传图片");
+                if (requests>=48 || cached>=12*1024*1024) throw new PictureRejected("等待下一批图片同步");
+                this.reportPhase(localize("正在压缩图片 {0}",requests+1));
+                let bytes;
+                try { bytes = await compressPicture(source,path); }
+                catch { throw new PictureRejected("静态图片压缩失败或格式不符，未上传原图"); }
+                requests++;
+                s.pictureCursor=path;
+                try {
+                    const normalized = await this.normalizePicture(s,bytes,path,sourceHash);
+                    cached+=normalized.bytes.byteLength;
+                    pictures.set(path,normalized);
+                    return normalized.bytes;
+                } catch (error) {
+                    if (!(error instanceof KeepError) || error.status!==429) throw error;
+                    requests=48;
+                    throw new PictureRejected("等待下一批图片同步");
+                }
+            };
+            const scan = await inventory(this.app, s, publish && s.mode === "A" ? [publish] : scopes, this.held, publish,normalize);
+            const {items} = scan;
+            const skipped = scan.skipped.filter(path=>!scan.excluded.has(path));
             await this.store.save();
-            if (s.mode === "B") this.scan = {state:s, items, skipped};
+            if (s.mode === "B") this.scan = {state:s,...scan};
             const verifyPublication = async()=>{
                 if (!publish || s.mode!=="A") return;
                 const generation = this.generation;
@@ -1217,7 +1301,14 @@ export class KeepSync {
                 }
             }
             const keys = new Map(items.map(item => [item.path, item.key]));
-            const changed = items.filter(item => !s.conflicts?.includes(item.key) && !s.deferred?.includes(item.key) && !s.bindings.some(b => b.key === item.key && b.path === item.path && b.hash === item.hash));
+            // Replacing metadata alone may produce the same compressed picture.
+            const byKey = new Map(s.bindings.map(b=>[b.key,b]));
+            for (const item of items) {
+                const b = byKey.get(item.key);
+                if (item.localHash && b && !b.removed && b.path===item.path && b.hash===item.hash)
+                    b.localHash = item.localHash;
+            }
+            const changed = items.filter(item => !s.conflicts?.includes(item.key) && !s.deferred?.includes(item.key) && !(byKey.get(item.key)?.path === item.path && byKey.get(item.key)?.hash === item.hash));
             const target = !publish ? undefined : publish.kind === "vault" ? {kind:"library",source_key:s.library}
                 : {kind:publish.kind,source_key:id(keys.get(publish.path) || "")};
             const prepare = s.mode === "A" && !!target;
@@ -1236,12 +1327,13 @@ export class KeepSync {
             }
             const rank = { folder: 0, attachment: 1, note: 2 };
             const assets = new Map<string,string>();
-            for (const b of s.bindings) if (b.asset && !b.removed) assets.set(b.path, b.asset);
+            for (const b of s.bindings) if (b.asset && !b.removed && pictureMime(b.path) && !scan.reasons.has(b.path)) assets.set(b.path, b.asset);
             changed.sort((a,b) => rank[a.kind] - rank[b.kind] || a.path.length - b.path.length);
             let index = 0;
             for (const item of changed) {
                 this.reportPhase(localize("正在上传第 {0}/{1} 项", ++index, changed.length));
-                const draft = await this.upload(s,item,keys.get(parent(item.path)) || null,preflight,assets,"",preparation);
+                const draft = await this.upload(s,item,keys.get(parent(item.path)) || null,preflight,assets,"",preparation,pictures.get(item.path));
+                pictures.delete(item.path);
                 if (draft) staged.push(draft);
             }
             this.reportPhase(localize("核对同步结果"));
