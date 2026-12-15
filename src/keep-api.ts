@@ -66,16 +66,35 @@ export class KeepApi {
     private refreshing?: Promise<Token>;
     constructor(private store: SmartMDStore) {}
 
-    async authorize(site: Site) {
+    get pendingSite(): Site | undefined {
+        return this.pending && this.pending.expires > Date.now() ? this.pending.site : undefined;
+    }
+
+    private expiration?: number;
+
+    cancelAuthorization() {
+        window.clearTimeout(this.expiration);
+        this.pending = undefined;
+    }
+
+    async authorize(site: Site, expired?:()=>void) {
+        if (this.store.switchingKeep) throw new Error(localize("正在连接 SmartKeep"));
         const verifier = encode(crypto.getRandomValues(new Uint8Array(48)));
         const state = encode(crypto.getRandomValues(new Uint8Array(32)));
         const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+        this.cancelAuthorization();
+        this.expiration = window.setTimeout(() => {
+            if (this.pending?.state !== state) return;
+            this.cancelAuthorization();
+            expired?.();
+        },600000);
         this.pending = { state, verifier, site, expires: Date.now() + 600000 };
         const params = new URLSearchParams({
             client_id: client, redirect_uri: callback, state, code_challenge_method: "S256",
             code_challenge: encode(new Uint8Array(digest))
         });
-        window.open(base(site) + "/authorize?" + params, "_blank");
+        try { window.open(base(site) + "/authorize?" + params, "_blank"); }
+        catch (e) { this.cancelAuthorization(); throw e; }
     }
 
     private async token(site: Site, body: object): Promise<Token> {
@@ -91,9 +110,13 @@ export class KeepApi {
 
     async connect(params: Record<string,string>): Promise<KeepLibrary> {
         const pending = this.pending;
+        if (pending && pending.state === params.state && params.error) {
+            this.cancelAuthorization();
+            throw new Error(localize("本次授权未通过，原有连接不变。"));
+        }
         if (!pending || pending.state !== params.state || !params.code || Date.now() >= pending.expires)
             throw new Error(localize("授权已过期，请重新连接"));
-        this.pending = undefined;
+        this.cancelAuthorization();
         const token = await this.token(pending.site, {
             grant_type: "authorization_code", code: params.code,
             redirect_uri: callback, code_verifier: pending.verifier
@@ -115,7 +138,7 @@ export class KeepApi {
     }
 
     async disconnect() {
-        this.pending = undefined;
+        this.cancelAuthorization();
         await this.store.setSecret(secret, "");
     }
 

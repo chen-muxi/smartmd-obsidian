@@ -28,7 +28,53 @@ export class KeepSync {
     readonly api: KeepApi;
     busy = false;
     status = "";
+    private checked = false;
+    get connecting() { return this.store.switchingKeep; }
+    get firstSync() {
+        const s = this.state;
+        return !!s && !s.lastSync && !s.cursor && !s.bindings.length;
+    }
+
+    private queued = false;
+    private incomplete = false;
+    private failed = false;
+    private publishing = false;
     private generation = 0;
+
+    get summary(): string {
+        const s = this.state;
+        if (this.connecting) return localize("正在连接 SmartKeep");
+        if (this.api.pendingSite) return localize("等待浏览器授权");
+        if (!s) return localize("连接 SmartKeep");
+        if (this.retired) return localize("已暂停");
+        if (this.busy) return localize(this.publishing ? "正在处理分享" : "同步处理中");
+        if (s.publication) return localize("分享结果待核对");
+        if (this.failed) return (s.paused ? localize("已暂停") + " · " : "") + localize("上次操作未完成");
+        if (s.paused) return localize(this.firstSync ? "等待预览" : "已暂停");
+        if (s.conflicts?.length) return localize("{0} 篇冲突待处理", s.conflicts.length);
+        if (this.incomplete || s.deferred?.length || s.movedOut?.length || s.deleted.length)
+            return localize("部分内容待处理");
+        if (this.queued || Object.keys(s.moves).length) return localize("等待同步");
+        return localize(this.checked && s.lastSync ? "已同步" : this.firstSync ? "等待首次同步" : "等待检查");
+    }
+
+    get guidance(): string {
+        const s = this.state;
+        if (!s || this.retired || this.busy) return "";
+        if (s.publication) return localize("点击核对结果，确认上次操作是否生效。请勿重复发布。");
+        if (this.failed) return this.status;
+        if (s.paused) return localize(!this.firstSync ? "本机已暂停。预览两端变化后可恢复，已有链接仍有效。" :
+            "已授权，尚未同步。请先预览并确认，两端的编辑和删除将同步。");
+        if (s.conflicts?.length) return localize("两份内容均已保留。请在下方对比版本，其他笔记继续同步。");
+        return this.incomplete ? this.status : "";
+    }
+
+    connectionChanged() {
+        this.status = "";
+        this.checked = this.queued = this.incomplete = this.failed = false;
+        this.changed();
+    }
+
     private stopped = false;
     private applying = new Set<string>();
     private timer?: number;
@@ -37,7 +83,8 @@ export class KeepSync {
 
     constructor(private app: App, private store: SmartMDStore,
         private held: (path: string) => boolean, private protect: (path: string) => Promise<boolean>,
-        private driveBusy: () => boolean, private changed: () => void, private driveRunning:()=>boolean = ()=>false) {
+        private driveBusy: () => boolean, private changed: () => void, private driveRunning:()=>boolean = ()=>false,
+        private progress:()=>void = ()=>{}) {
         this.api = new KeepApi(store);
     }
 
@@ -53,6 +100,7 @@ export class KeepSync {
     dispose() {
         this.stopped = true;
         this.api.cancelAction();
+        this.api.cancelAuthorization();
         window.clearTimeout(this.timer);
     }
 
@@ -65,6 +113,10 @@ export class KeepSync {
             !(event==="rename" && oldPath && (allowedPath(oldPath) ||
                 Object.values(s.moves).some(p=>p===oldPath || p.startsWith(oldPath+"/")))))) return;
         this.generation++;
+        if (!s.paused && !this.queued) {
+            this.queued = true;
+            this.progress();
+        }
         if (event !== "change") {
             if (s.detached) {
                 const from = oldPath || path;
@@ -86,7 +138,7 @@ export class KeepSync {
     }
 
     background() {
-        if (this.retired || !this.state || this.state.paused || this.busy || this.stopped || this.driveRunning()) return;
+        if (this.connecting || this.retired || !this.state || this.state.paused || this.busy || this.stopped || this.driveRunning()) return;
         void this.run().catch(() => {});
     }
 
@@ -311,14 +363,18 @@ export class KeepSync {
     async pause() {
         if (this.busy || !this.state) throw new Error("操作正在进行，请稍后暂停");
         this.state.paused = true;
+        this.failed = false;
         await this.store.save();
+        this.changed();
     }
 
     async disconnect() {
+        if (this.connecting) throw new Error(localize("正在连接 SmartKeep"));
         if (this.state?.publication) throw new Error("请先核对发布回执");
         await this.pause();
         await this.api.disconnect();
         delete this.store.settings.local.keep;
+        this.connectionChanged();
         await this.store.save();
     }
 
@@ -800,7 +856,7 @@ export class KeepSync {
             s.usage = usage;
             if (page.items.some((v: any) => v.status === "blocked") ||
                 usage.used_bytes + usage.reserved_bytes + usage.estimated_additional_bytes > usage.limit_bytes) {
-                throw new Error("容量或文件限制阻止同步，已保留本地内容");
+                throw new Error(localize("空间或文件超出限制。请检查可用容量和附件大小后重试。"));
             }
         }
         return preflight;
@@ -962,6 +1018,7 @@ export class KeepSync {
     }
 
     async run(confirm?: (summary: string) => Promise<boolean>, publish?: Scope & {access?:AccessKind}) {
+        if (this.connecting) throw new Error(localize("正在连接 SmartKeep"));
         if (this.retired) throw new Error(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
         const original = this.state;
         try {
@@ -1018,7 +1075,11 @@ export class KeepSync {
         if (s.mode==="A" && this.driveRunning()) throw new Error(localize("OneDrive 正在同步，请在完成后更新发布"));
         window.clearTimeout(this.timer);
         this.busy = true;
+        this.publishing = !!publish;
+        this.failed = false;
+        const generation = this.generation;
         try {
+            this.progress();
             this.guard(s);
             if (s.publication) {
                 const key = s.publication.key;
@@ -1055,7 +1116,7 @@ export class KeepSync {
                 let summary = localize("当前库 ") + this.app.vault.getName() + " · smartkeep." + s.site;
                 if (s.mode === "B") {
                     const bytes = initial.items.reduce((total, item) => total + item.bytes, 0);
-                    const first = !s.lastSync && !s.cursor && !s.bindings.length;
+                    const first = this.firstSync;
                     const remote:CloudItem[] = [];
                     let token = "";
                     do {
@@ -1208,7 +1269,11 @@ export class KeepSync {
                 await this.refreshRanges(s);
                 publishedId = published.release_id;
             }
-            if (!s.conflicts?.length && !held.length && !s.deferred?.length) s.lastSync = Date.now();
+            this.checked = true;
+            this.queued = generation !== this.generation;
+            this.incomplete = !!(held.length || skipped.length || s.deferred?.length || s.movedOut?.length || s.deleted.length);
+            if (!this.incomplete && !this.queued && !s.conflicts?.length && !Object.keys(s.moves).length)
+                s.lastSync = Date.now();
             const deletedSource = s.mode==="A" && s.bindings.find(b=>!b.removed && b.kind==="note" && s.deleted.includes(b.key));
             this.status = deletedSource ? localize("本地来源已删除，线上仍可访问，请核对发布范围：")+deletedSource.path :
                 s.movedOut?.length ? localize("有 ")+s.movedOut.length+localize(" 篇已移出云端同步库，本机保留并暂停这些笔记的同步") :
@@ -1218,7 +1283,14 @@ export class KeepSync {
             await this.store.save();
             if (publishedId) return s.releases.find(r=>r.id===publishedId);
         } catch (e) {
-            this.status = e instanceof Error ? e.message : localize("同步失败");
+            this.failed = true;
+            this.status = e instanceof KeepError && e.status === 401
+                ? localize("授权已失效。请在设备连接中重新授权，选择原站点和知识库。")
+                : e instanceof KeepError && e.status === 507
+                ? localize("空间不足，请清理云端空间后重试。本地文件仍保留。")
+                : e instanceof Error && /net::ERR_|Failed to fetch|NetworkError|ENOTFOUND|ECONNRESET|ETIMEDOUT/i.test(e.message)
+                ? localize("无法连接 SmartKeep。请检查网络后重试。")
+                : e instanceof Error ? e.message : localize("同步失败");
             throw e;
         } finally {
             this.preparing = [];

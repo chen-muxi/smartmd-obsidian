@@ -142,6 +142,54 @@ export class LibraryControls {
                 })));
             return;
         }
+        if (sync.connecting) {
+            new Setting(container).setName(localize("正在连接 SmartKeep"));
+            return;
+        }
+        const expired = () => {
+            new Notice(localize("等待授权已超时，请重新登录。"));
+            refresh();
+        };
+        const waiting = sync.api.pendingSite;
+        if (waiting) {
+            new Setting(container).setName(localize("等待浏览器授权") + " · smartkeep." + waiting)
+                .setDesc(localize("在浏览器中选择知识库并允许连接，然后返回 Obsidian。浏览器未打开时，取消等待后再试。"))
+                .addButton(b=>b.setButtonText(localize("取消等待")).onClick(()=>{
+                    sync.api.cancelAuthorization();
+                    refresh();
+                }));
+        }
+        if (!s && !waiting) {
+            new Setting(container).setName(localize("登录 SmartKeep 并连接此知识库"))
+                .setDesc(localize("选择账号所在站点。首次使用可新建云端库；连接已有云端库时，建议从空的本地库开始。"))
+                .addButton(b => b.setButtonText(localize("登录国内站")).setCta().onClick(action(() => sync.api.authorize("cn",expired))))
+                .addButton(b => b.setButtonText(localize("登录国际站")).onClick(action(() => sync.api.authorize("me",expired))));
+            container.createEl("p",{text:localize("授权后，本库的 OneDrive 和传统自动发布会暂停，原链接仍有效。确认预览后才开始同步。")});
+            container.createEl("p",{text:localize("笔记默认私有。已分享目录内的新笔记会沿用该目录的访问权限。")});
+        }
+        if (s) {
+            const info = new Setting(container).setClass("smartmd-keep-state").setName(sync.summary);
+            const meta = info.descEl.createDiv();
+            meta.setText(["smartkeep." + s.site, s.lastSync ? localize("上次完整同步 {0}",new Date(s.lastSync).toLocaleString()) : ""].filter(Boolean).join(" · "));
+            if (sync.guidance) info.descEl.createDiv({text:sync.guidance,cls:"smartmd-keep-guide"});
+            const label = s.publication ? localize("核对结果") : s.paused
+                ? localize(sync.firstSync ? "预览并启用" : "预览并恢复") : localize("立即更新");
+            info.addButton(b => b.setButtonText(label).setCta().setDisabled(sync.busy)
+                .onClick(action(() => sync.run(message => this.confirm(message)))));
+            if (s.paused && !s.publication) info.addButton(b=>b.setButtonText(localize("仅刷新分享"))
+                .setDisabled(sync.busy).onClick(action(()=>sync.refreshSharing())));
+            if (!s.paused) info.addButton(b => b.setButtonText(localize("暂停")).setDisabled(sync.busy).onClick(action(() => sync.pause())));
+            if (s.usage && s.usage.limit_bytes > 0) {
+                const size = (bytes:number) => bytes < 1024 ? bytes + " B" : bytes < 1048576 ?
+                    (bytes/1024).toFixed(1) + " KiB" : +(bytes/1048576).toFixed(2) + " MiB";
+                const usage = new Setting(container).setName(localize("笔记、图片及附件"))
+                    .setDesc(localize("上次预检已用 ") + size(s.usage.used_bytes) + " / " + size(s.usage.limit_bytes));
+                const bar = usage.controlEl.createEl("progress", {cls:"smartmd-keep-usage"});
+                bar.max = s.usage.limit_bytes;
+                bar.value = s.usage.used_bytes;
+                bar.setAttribute("aria-label",usage.descEl.textContent || "");
+            }
+        }
         for (const path of this.drafts?.getAiPendingPaths() || []) {
             if (!this.app.vault.getAbstractFileByPath(path)) continue;
             new Setting(container).setName(path).setDesc(localize("AI 改稿待确认，已暂停这篇笔记的同步和自动发布。"))
@@ -152,14 +200,7 @@ export class LibraryControls {
                     }
                 })));
         }
-        if (!s) {
-            new Setting(container).setName(localize("登录 SmartKeep 并连接此知识库"))
-                .setDesc(localize("选择账号所在站点，在浏览器中登录并授权。返回后先预览，再启用同步。"))
-                .addButton(b => b.setButtonText(localize("登录国内站")).setCta().onClick(action(() => sync.api.authorize("cn"))))
-                .addButton(b => b.setButtonText(localize("登录国际站")).onClick(action(() => sync.api.authorize("me"))));
-            container.createEl("p",{text:localize("连接后将暂停 OneDrive 和传统自动发布，已分享的链接仍有效。笔记默认私有，点击发布才会生成分享链接。首次连接已有云端库时，建议使用本地空库。")});
-            return;
-        }
+        if (!s) return;
         for (const r of sync.recoveries(s)) {
             new Setting(container).setName(r.path).setDesc(localize("本机恢复副本 · ") + new Date(r.time).toLocaleString() +
                 (r.source ? localize(" · 解决冲突前的")+localize(r.source)+localize("版本") : localize(" · 云端删除时保留的修改"))+localize("，不会自动发布。"))
@@ -172,11 +213,6 @@ export class LibraryControls {
                     modal.contentEl.createEl("pre",{text}).style.whiteSpace = "pre-wrap";
                     modal.open();
                 })));
-        }
-        if (s.usage) {
-            const mb = (bytes: number) => (bytes / 1048576).toFixed(2) + " MiB";
-            new Setting(container).setName(localize("笔记、图片及附件")).setDesc(localize("上次预检已用 ") +
-                mb(s.usage.used_bytes) + " / " + mb(s.usage.limit_bytes));
         }
         if (s.mode==="B" && !s.transition) {
             for (const note of s.bindings.filter(b=>s.movedOut?.includes(b.key))) {
@@ -201,8 +237,8 @@ export class LibraryControls {
         for (const key of s.conflicts || []) {
             const path = s.bindings.find(b=>b.key===key)?.path;
             if (!path) continue;
-            new Setting(container).setName(path).setDesc(localize("本地和云端都已修改。其他笔记继续同步。"))
-                .addButton(b=>b.setButtonText(localize("对比版本")).setDisabled(sync.busy).onClick(action(async()=>{
+            new Setting(container).setName(path).setDesc(localize(s.paused ? "两份内容均已保留。恢复同步后可对比版本。" : "本地和云端都已修改。其他笔记继续同步。"))
+                .addButton(b=>b.setButtonText(localize("对比版本")).setDisabled(sync.busy || s.paused).onClick(action(async()=>{
                     const preview = await sync.compare(s,key);
                     const {local,cloud} = preview;
                     const modal = new Modal(this.app);
@@ -237,22 +273,12 @@ export class LibraryControls {
                     modal.open();
                 })));
         }
-        if (s.mode==="B" && s.paused && !s.lastSync && !s.transition) {
-            container.createEl("p",{text:localize("已连接。点击「预览并启用」核对本地和云端内容。确认后两端的编辑和删除都会同步。")});
-        }
-        const info = new Setting(container).setName(localize("双向同步") + " · smartkeep." + s.site)
-            .setDesc([s.paused && localize("已暂停"), sync.status, s.lastSync && new Date(s.lastSync).toLocaleString()].filter(Boolean).join(" · "));
-        info.addButton(b => b.setButtonText(s.paused ? localize("预览并启用") : localize("立即更新")).setDisabled(sync.busy)
-            .onClick(action(() => sync.run(message => this.confirm(message)))));
-        if (s.paused && !s.transition && !s.publication) info.addButton(b=>b.setButtonText(localize("仅刷新分享"))
-            .setDisabled(sync.busy).onClick(action(()=>sync.refreshSharing())));
-        if (!s.paused) info.addButton(b => b.setButtonText(localize("暂停")).setDisabled(sync.busy).onClick(action(() => sync.pause())));
         new Setting(container).setName(localize("设备连接")).setDesc(localize("重新授权时请选择同一站点和知识库。"))
-            .addButton(b => b.setButtonText(localize("重新授权")).setDisabled(sync.busy).onClick(action(() => sync.api.authorize(s.site))))
+            .addButton(b => b.setButtonText(localize("重新授权")).setDisabled(sync.busy || !!waiting).onClick(action(() => sync.api.authorize(s.site,expired))))
             .addButton(b => b.setButtonText(localize("断开本机")).setDisabled(sync.busy).onClick(action(async () => {
                 if (await this.confirm(localize("停止本机连接并清除设备凭据，保留现有分享及本地文件。OneDrive 和传统发布需手动确认恢复。"))) await sync.disconnect();
             })));
-        new Setting(container).setName(localize("发布到 SmartKeep")).setDesc(localize("发布文件夹后，新增笔记会自动分享。"))
+        new Setting(container).setName(localize("发布到 SmartKeep")).setDesc(localize("笔记默认私有。已分享目录内的新笔记会沿用该目录的访问权限。"))
             .addButton(b => b.setButtonText(localize("当前笔记")).onClick(() => {
                 const file = this.app.workspace.getActiveFile();
                 if (file?.extension.toLowerCase() === "md") this.publish({ kind:"note", path:file.path });

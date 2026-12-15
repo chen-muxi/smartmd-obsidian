@@ -1122,3 +1122,16 @@
 .smartmd-binding-progress { width: 100%; }
 
 .smartmd-preview-list { white-space: pre-wrap; max-height: 50vh; overflow-y: auto; }
+
+.smartmd-keep-state {
+    padding: var(--size-4-3);
+    border-radius: var(--radius-m);
+    background: var(--background-secondary);
+    flex-wrap: wrap;
+    gap: var(--size-4-2);
+}
+.smartmd-keep-state .setting-item-info { flex: 1 1 18em; }
+.smartmd-keep-state .setting-item-control { flex-wrap: wrap; }
+.smartmd-keep-state .setting-item-name { font-weight: var(--font-semibold); }
+.smartmd-keep-guide { margin-top: var(--size-4-2); color: var(--text-normal); overflow-wrap: anywhere; }
+.smartmd-keep-usage { width: min(9rem, 27vw); accent-color: var(--interactive-accent); }

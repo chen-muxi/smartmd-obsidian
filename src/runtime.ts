@@ -99,8 +99,19 @@ export class SmartMDRuntime {
         this.updateStatusBarLanguage();
     }
 
-    private updateStatusBarLanguage(): void {
+    openSyncStatus(): void {
+        this.openSettingsTab(this.keep?.state || this.keep?.connecting || this.keep?.api.pendingSite ? "publish" :
+            this.supportsOneDrive && this.store.settings.local.microsoftAccountId ? "onedrive" : "home");
+    }
+
+    updateStatusBarLanguage(): void {
         if (!this.statusBarItem) return;
+        if (this.keep?.state || this.keep?.connecting || this.keep?.api.pendingSite) {
+            const state = this.keep.summary;
+            this.statusBarItem.setText("SmartKeep · " + state);
+            this.statusBarItem.title = localize("打开 SmartKeep 同步与发布");
+            return;
+        }
         this.statusBarItem.setText(this.statusBarText ? localizeMessage(this.statusBarText) : localize("SmartMD: 就绪"));
         this.statusBarItem.title = localize("点击打开 SmartMD 设置");
     }
@@ -271,8 +282,10 @@ export class SmartMDRuntime {
         this.keep = new KeepSync(this.app, this.store, path => this.publish.isAiPending(path),
             async path => this.external ? this.external.protectRemoteDelete(path) : false,
             () => this.oneDrive.isBusy() || this.oneDrive.settings().runAllowed === true,
-            () => { if (this.settingsTab?.containerEl.isConnected) this.settingsTab.display(); },
-            ()=>this.oneDrive.isBusy());
+            () => { this.updateStatusBarLanguage(); this.settingsTab?.refreshKeepView(); },
+            ()=>this.oneDrive.isBusy(),
+            () => { this.updateStatusBarLanguage(); this.settingsTab?.refreshKeepProgress(); });
+        this.updateStatusBarLanguage();
         this.libraryControls = new LibraryControls(this.app, this.keep, this.publish, ()=>this.oneDrive.scheduleAfterSave());
         this.plugin.registerObsidianProtocolHandler("smartmd-library", async params => {
             try {
@@ -282,6 +295,8 @@ export class SmartMDRuntime {
                 const unlock = this.publish.lockOrganizerWrites();
                 this.store.switchingKeep = true;
                 try {
+                    this.updateStatusBarLanguage();
+                    this.settingsTab?.refreshKeepView();
                     const state = await this.keep.api.connect(params);
                     if (state.mode === "B") {
                         await this.publish.pauseLegacySpaces();
@@ -293,8 +308,13 @@ export class SmartMDRuntime {
                     this.store.switchingKeep = false;
                     unlock();
                 }
+                this.keep.connectionChanged();
                 this.openSettingsTab("publish");
-            } catch (error) { report(error); }
+            } catch (error) {
+                this.updateStatusBarLanguage();
+                this.settingsTab?.refreshKeepView();
+                report(error);
+            }
         });
         this.plugin.registerInterval(window.setInterval(() => this.keep.background(), 60000));
         this.plugin.registerDomEvent(document, "visibilitychange", () => {
@@ -1012,7 +1032,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
 
         const content = containerEl.createDiv({ cls: "smartmd-settings-content" });
         if (this.activePage === "home") this.homeSection(content);
-        else if (this.activePage === "publish") this.runtime.libraryControls.render(content, () => this.display());
+        else if (this.activePage === "publish") this.runtime.libraryControls.render(content, () => { this.runtime.updateStatusBarLanguage(); this.refreshKeepView(); });
         else if (this.activePage === "traditional") this.publishSection(content);
         else if (this.activePage === "onedrive" && this.runtime.supportsOneDrive)
             this.oneDriveSection(content, filesOpen, recoveryDetails?.open ?? false);
@@ -1147,7 +1167,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 page: "publish",
                 title: localize("SmartKeep 同步与发布"),
                 description: localize("推荐 · 双向同步，笔记默认私有，按需分享。已分享目录会自动分享新增笔记。"),
-                status: this.runtime.keep.state ? localize(this.runtime.keep.retired || this.runtime.keep.state.paused ? "已暂停" : "双向同步") : localize("连接 SmartKeep"),
+                status: this.runtime.keep.summary,
             },
             {
                 page: "traditional",
@@ -1167,7 +1187,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 page: "onedrive",
                 title: localize("OneDrive 多设备同步"),
                 description: localize("在插件独立空间同步知识库文件和非敏感插件状态。"),
-                status: localizeMessage(this.runtime.oneDrive.statusText()),
+                status: this.runtime.keep.state?.mode === "B" ? localize("已暂停") : localizeMessage(this.runtime.oneDrive.statusText()),
             });
         }
         if (this.runtime.supportsExternalFolderSync) {
@@ -1190,7 +1210,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 cls: "smartmd-feature-card",
                 attr: { type: "button" },
             });
-            button.createDiv({ cls: "smartmd-feature-status", text: card.status });
+            button.createDiv({ cls: card.page === "publish" ? "smartmd-feature-status smartmd-keep-home" : "smartmd-feature-status", text: card.status });
             button.createDiv({ cls: "smartmd-feature-title", text: card.title });
             button.createEl("p", { text: card.description });
             button.createDiv({ cls: "smartmd-home-link", text: localize("进入设置") });
@@ -1333,6 +1353,25 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             this.display();
         });
         spaceSetting.addButton((button) => button.setButtonText(localize("管理")).setCta().onClick(() => this.runtime.publish.openManager()));
+    }
+
+    refreshKeepView(): void {
+        if (!this.containerEl.isConnected || !["home","publish"].includes(this.activePage)) return;
+        const scroller = this.containerEl.closest(".vertical-tab-content") ?? this.containerEl;
+        const top = scroller.scrollTop;
+        this.display();
+        scroller.scrollTop = top;
+    }
+
+    refreshKeepProgress(): void {
+        if (!this.containerEl.isConnected) return;
+        if (this.activePage === "home") {
+            this.containerEl.querySelector<HTMLElement>(".smartmd-keep-home")?.setText(this.runtime.keep.summary);
+        }
+        if (this.activePage !== "publish") return;
+        const row = this.containerEl.querySelector<HTMLElement>(".smartmd-keep-state");
+        row?.querySelector<HTMLElement>(".setting-item-name")?.setText(this.runtime.keep.summary);
+        if (this.runtime.keep.busy) row?.querySelectorAll("button").forEach(button => button.disabled = true);
     }
 
     updateOneDriveStatusText(): void {

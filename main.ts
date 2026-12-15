@@ -13,7 +13,7 @@ export default class SmartMDPlugin extends Plugin {
             this.statusBarItem.addClass("smartmd-status-bar-item");
             this.statusBarItem.title = localize("点击打开 SmartMD 设置");
             this.statusBarItem.onclick = () => {
-                this.runtime?.openSettingsTab("onedrive");
+                this.runtime?.openSyncStatus();
             };
         } catch {}
         this.runtime = new SmartMDRuntime(this.app, this, this.statusBarItem);
