@@ -1158,3 +1158,18 @@
     }
     .smartmd-feature-card p { margin-bottom: 6px; }
 }
+
+.smartmd-microsoft-link {
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+}
+.smartmd-microsoft-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-block: 10px;
+}
+.smartmd-microsoft-actions button { min-height: 40px; height: auto; white-space: normal; }
+input.smartmd-microsoft-address { width: 100%; user-select: text; -webkit-user-select: text; }
+input.smartmd-microsoft-address[hidden] { display: none; }

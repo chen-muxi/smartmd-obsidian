@@ -41,9 +41,31 @@ export class MicrosoftDeviceCodeModal extends Modal {
             event.preventDefault();
             void this.openVerificationPage(challenge.verificationUri);
         });
-        const openButton = content.createEl("button", { text: localize("打开微软验证页面") });
+        link.addClass("smartmd-microsoft-link");
+        const actions = content.createDiv({ cls: "smartmd-microsoft-actions" });
+        const openButton = actions.createEl("button", { text: localize("打开微软验证页面") });
         openButton.addEventListener("click", () => {
             void this.openVerificationPage(challenge.verificationUri);
+        });
+        const copyLink = actions.createEl("button", { text: localize("复制验证链接") });
+        const manual = content.createEl("input", { cls: "smartmd-microsoft-address" });
+        manual.type = "text";
+        manual.readOnly = true;
+        manual.value = challenge.verificationUri;
+        manual.setAttribute("aria-label", localize("微软验证链接"));
+        manual.hidden = true;
+        manual.addEventListener("click", () => manual.select());
+        copyLink.addEventListener("click", async () => {
+            try {
+                await this.writeClipboard(challenge.verificationUri);
+                new Notice(localize("验证链接已复制，请粘贴到浏览器打开。"));
+            } catch {
+                if (!manual.isConnected) return;
+                manual.hidden = false;
+                manual.focus();
+                manual.select();
+                new Notice(localize("无法自动复制，请手动复制下方网址。"));
+            }
         });
         content.createEl("p", { text: localize("第二步：输入以下设备码并授权") });
         const code = content.createEl("p", { cls: "smartkeep-microsoft-device-user-code" });
@@ -83,16 +105,20 @@ export class MicrosoftDeviceCodeModal extends Modal {
         }
     }
 
+    private async writeClipboard(text: string): Promise<void> {
+        const clipboard = this.contentEl.ownerDocument.defaultView?.navigator.clipboard;
+        if (clipboard?.writeText) {
+            await clipboard.writeText(text);
+        } else if (Platform.isDesktopApp && typeof (window as any).require === "function") {
+            (window as any).require("electron").clipboard.writeText(text);
+        } else {
+            throw new Error("clipboard unavailable");
+        }
+    }
+
     private async copyCode(code: string): Promise<void> {
         try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(code);
-            } else if (Platform.isDesktopApp &&
-                typeof (window as any).require === "function") {
-                (window as any).require("electron").clipboard.writeText(code);
-            } else {
-                throw new Error("clipboard unavailable");
-            }
+            await this.writeClipboard(code);
             new Notice(localize("设备码已复制。只在微软官方验证页面使用。"));
         } catch {
             new Notice(localize("无法复制设备码，请手动输入页面显示的代码。"));

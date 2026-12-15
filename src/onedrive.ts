@@ -5642,7 +5642,7 @@ export class OneDriveSyncService {
                         } finally { fs.closeSync(fd); }
                     };
                     result = await this.upload(file.path, bytes, false, null, undefined, undefined, guard, file.mtime);
-                    result = await this.setUploadedModificationTime(result, file.mtime, bytes, undefined, guard);
+                    result = await this.setUploadedModificationTime(result, file.mtime, bytes, undefined, guard, false, true);
                 } finally {
                     this.previewVaultId = before;
                 }
@@ -5716,7 +5716,7 @@ export class OneDriveSyncService {
                     }
                     const expectedMtime = Object.prototype.hasOwnProperty.call(prior.sourceMtimeByPath || {}, item.path)
                         ? prior.sourceMtimeByPath?.[item.path] : undefined;
-                    if (expectedMtime !== undefined && item.mtime !== expectedMtime) {
+                    if (expectedMtime !== undefined && !this.matchesFirstCopyTime(item.mtime, expectedMtime)) {
                         throw new Error(localize("OneDrive 尚未确认文件原修改时间：{0}", redactOneDriveText(item.path)));
                     }
                     if (!finishOnly && current.get(item.path)?.sha256 !== file.sha256) {
@@ -6809,9 +6809,16 @@ export class OneDriveSyncService {
         return finalItem;
     }
 
+    // Some OneDrive accounts truncate fileSystemInfo to seconds. Accept that
+    // representation only after reading back the exact first-copy bytes.
+    private matchesFirstCopyTime(remote: number | undefined, source: number): boolean {
+        return Number.isFinite(source) && source > 0 && remote !== undefined && remote > 0 &&
+            (remote === source || remote === Math.floor(source / 1000) * 1000);
+    }
+
     private async setUploadedModificationTime(
         uploaded: any, mtime: number, data: ArrayBuffer, operation?: RunTicket, beforeGraphDispatch?: () => void,
-        acceptAcknowledgedTimestamp = false,
+        acceptAcknowledgedTimestamp = false, firstCopy = false,
     ): Promise<any> {
         const version = uploaded?.eTag || uploaded?.etag;
         if (!uploaded?.id || !version || !Number.isFinite(mtime) || mtime <= 0) {
@@ -6844,12 +6851,15 @@ export class OneDriveSyncService {
             const current = await this.graph("GET", itemPath + select, undefined, undefined, checkCurrent);
             const etag = current?.eTag || current?.etag;
             if (current?.id === uploaded.id && etag && current.size === data.byteLength &&
-                this.remoteModificationTime(current) === mtime &&
+                (firstCopy ? !!current.fileSystemInfo?.lastModifiedDateTime &&
+                    this.matchesFirstCopyTime(this.remoteModificationTime(current), mtime)
+                    : this.remoteModificationTime(current) === mtime) &&
                 sameBytes(await this.remoteBytes({ id: current.id, etag, path: String(current.name || ""),
                     name: String(current.name || ""), size: current.size }), data)) {
                 const after = await this.graph("GET", itemPath + select, undefined, undefined, checkCurrent);
                 if (after?.id === current.id && (after.eTag || after.etag) === etag &&
-                    this.remoteModificationTime(after) === mtime) return { ...uploaded, ...current, eTag: etag };
+                    this.remoteModificationTime(after) === this.remoteModificationTime(current) &&
+                    (!firstCopy || !!after.fileSystemInfo?.lastModifiedDateTime)) return { ...uploaded, ...current, eTag: etag };
             }
         } catch (error: any) {
             checkCurrent();
