@@ -554,7 +554,7 @@ export class OneDriveSyncService {
     private resumedOperation: RunTicket | null = null;
     private resumedTransientState: { confirmed: boolean; runAllowed: boolean } | null = null;
     private resumedScope = "";
-    private resumedSettings: any | null = null;
+    private resumedSettings: object | null = null;
     private resumedAuthorizedPath = "";
     private resumedAuthorizedAction: ResumedAction | null = null;
 
@@ -2588,7 +2588,7 @@ export class OneDriveSyncService {
         const generation = this.resumedApprovalGeneration;
         const unchanged = () => this.settings() === settings && this.resumedContextKey() === scope &&
             this.resumedApprovalGeneration === generation;
-        await this.assertFirstCommitGraphAccount(settings.confirmationAccountId!);
+        await this.assertFirstCommitGraphAccount(settings.confirmationAccountId);
         const remote = await this.remoteFiles(true, true);
         if (!unchanged() || !this.canResumeManualSync()) return null;
         this.authority.confirm(settings);
@@ -2918,7 +2918,7 @@ export class OneDriveSyncService {
                             // the generic sync(true) shortcut before registry.
                             const meta = await this.readRemoteFileMetadata("vaults/registry.json", true);
                             const registry = await this.readSharedState("vaults/registry.json");
-                            if (!meta?.etag || !Array.isArray(registry?.vaults)) {
+                            if (!meta?.etag || !registry || !Array.isArray(registry.vaults)) {
                                 throw new Error("云端注册表版本不可信，禁止创建新库");
                             }
                             const ticket = await this.stageFirstConnectionCommit({
@@ -3433,9 +3433,9 @@ export class OneDriveSyncService {
                         }
 
                         // 层次四：SHA-1 剪枝（0 网络请求）
-                        if (remoteItem.sha1Hash && globalThis.crypto?.subtle) {
+                        if (remoteItem.sha1Hash && crypto?.subtle) {
                             try {
-                                const digest = await globalThis.crypto.subtle.digest("SHA-1", localData);
+                                const digest = await crypto.subtle.digest("SHA-1", localData);
                                 const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
                                 if (hex === remoteItem.sha1Hash.toUpperCase()) {
                                     firstSyncMatches.set(path, true);
@@ -3686,8 +3686,14 @@ export class OneDriveSyncService {
                                         lastAttemptError = null;
                                         break;
                                     }
-                                    takeCloud = (!old?.localHash || await this.sha256Bytes(peer) !== old.localHash)
-                                        && await this.oneDriveVersionWins(path, localItem.mtime, remoteItem);
+                                    const peerChanged = !old?.localHash || await this.sha256Bytes(peer) !== old.localHash;
+                                    takeCloud = peerChanged && await this.oneDriveVersionWins(path, localItem.mtime, remoteItem);
+                                    // A simultaneous edit must remain recoverable on either side of the tie-break.
+                                    if (peerChanged) {
+                                        await this.assertFresh(operation, path, localItem, remoteItem);
+                                        await this.writeVerifiedRecovery(operation, path, takeCloud ? localBytes : peer,
+                                            takeCloud ? "vault" : "external");
+                                    }
                                 }
                                 if (takeCloud) {
                                     resultingHash = await this.download(operation, remoteItem, path, localItem, false, currentLocalHash);
@@ -3807,7 +3813,7 @@ export class OneDriveSyncService {
                         } catch (err: any) {
                             lastAttemptError = err;
                             if (!err?.isUnknownCommit && !err?.recheckDeletion && !err?.retryAfterMs && err?.status === 503 && attempts < 2) {
-                                await new Promise((r) => setTimeout(r, 200));
+                                await new Promise((r) => window.setTimeout(r, 200));
                                 continue;
                             }
                             throw err;
@@ -4769,7 +4775,7 @@ export class OneDriveSyncService {
             throw new Error("空白AppFolder历史初始化的设备或账号身份不可信，拒绝恢复");
         }
         const payload = await this.readSharedState("vaults/registry.json");
-        if (!Array.isArray(payload?.vaults) || payload.vaults.length ||
+        if (!payload || !Array.isArray(payload.vaults) || payload.vaults.length ||
             payload.bootstrapOpId !== journal.opId) {
             throw new Error("空白AppFolder初始化结果未知，必须保留历史操作并人工对账");
         }
@@ -4860,7 +4866,7 @@ export class OneDriveSyncService {
             guard();
             const current = await this.readSharedState("vaults/registry.json");
             const meta = await this.readRemoteFileMetadata("vaults/registry.json", true);
-            if (!Array.isArray(current?.vaults) || current.vaults.length ||
+            if (!current || !Array.isArray(current.vaults) || current.vaults.length ||
                 current.bootstrapOpId !== journal.opId || !meta?.id || !meta.etag) {
                 throw new Error("空注册表已发出但回读身份不完整，保留事务待对账");
             }
@@ -4876,7 +4882,7 @@ export class OneDriveSyncService {
             settings.emptyAppFolderBootstrap = journal;
             journal.stage = "RECONCILE_REQUIRED";
             journal.updatedAt = Date.now();
-            try { await (this.store as any).save(); } catch {}
+            try { await (this.store as any).save(); } catch { /* Preserve the original failure and the in-memory operation journal. */ }
             throw new Error("空白AppFolder初始化未完成，已保留原操作待只读对账");
         }
     }
@@ -5056,7 +5062,7 @@ export class OneDriveSyncService {
             throw new Error("独立副本提交前旧基线已变化");
     }
 
-    private async captureIndependentCopyArchive(newCloudVaultId: string): Promise<any | null> {
+    private async captureIndependentCopyArchive(newCloudVaultId: string) {
         const settings = this.settings();
         if (!Object.keys(settings.fileStates || {}).length && !settings.firstCommitJournal && !settings.firstFileJournal)
             return null;
@@ -5160,7 +5166,7 @@ export class OneDriveSyncService {
         }
         const currentRegistry = await this.readSharedState("vaults/registry.json");
         const registryMeta = await this.readRemoteFileMetadata("vaults/registry.json", true);
-        if (!Array.isArray(currentRegistry?.vaults) || !registryMeta
+        if (!currentRegistry || !Array.isArray(currentRegistry.vaults) || !registryMeta
             || registryMeta.etag !== input.registryEtag
             || JSON.stringify(currentRegistry.vaults) !== JSON.stringify(input.registryVaults)) {
             throw new Error("云端注册表已变化，不能签发旧预览票据。");
@@ -5293,7 +5299,7 @@ export class OneDriveSyncService {
         } catch {
             if (proposal.priorBindingArchive) {
                 journal.stage = "RECONCILE_REQUIRED";
-                try { await (this.store as any).saveWithIdentityGuard(() => this.assertIndependentCopyScope(proposal.priorBindingArchive)); } catch {}
+                try { await (this.store as any).saveWithIdentityGuard(() => this.assertIndependentCopyScope(proposal.priorBindingArchive)); } catch { /* Preserve the original failure and the in-memory operation journal. */ }
                 return blocked("新副本原操作持久结果待核实，旧历史和基线保留，未执行云端写入。");
             }
             delete (settings as any).firstCommitJournal;
@@ -5317,7 +5323,7 @@ export class OneDriveSyncService {
         } catch {
             journal.stage = "RECONCILE_REQUIRED";
             journal.updatedAt = Date.now();
-            try { await (this.store as any).save(); } catch {}
+            try { await (this.store as any).save(); } catch { /* Preserve the original failure and the in-memory operation journal. */ }
             // Never blindly retry a PUT: the server may already have committed it.
             return { status: "RECONCILE_REQUIRED", reason: "注册提交结果未知，需要只读对账，禁止自动重试。" };
         } finally {
@@ -5346,7 +5352,7 @@ export class OneDriveSyncService {
         }
         try {
             const registry = await this.readSharedState("vaults/registry.json");
-            if (!Array.isArray(registry?.vaults)) {
+            if (!registry || !Array.isArray(registry.vaults)) {
                 return { status: "RECONCILE_REQUIRED", reason: "远端注册状态异常。" };
             }
             const matches = registry.vaults.filter((item: any) =>
@@ -5453,7 +5459,7 @@ export class OneDriveSyncService {
         await this.assertFirstCommitGraphAccount(journal.accountId, scope);
         const registry: any = await this.readSharedState("vaults/registry.json", scope);
         const registered = this.settings().firstCommitJournal as FirstCommitJournal;
-        if (!Array.isArray(registry?.vaults) || !Array.isArray(registered?.registryBefore)) {
+        if (!registry || !Array.isArray(registry.vaults) || !Array.isArray(registered?.registryBefore)) {
             throw new Error("云端注册表不完整，禁止文件传输。");
         }
         const targets = registry.vaults.filter((item: any) => item?.id === journal.cloudVaultId);
@@ -5681,7 +5687,7 @@ export class OneDriveSyncService {
         } catch {
             durable.stage = "RECONCILE_REQUIRED";
             durable.updatedAt = Date.now();
-            try { await (this.store as any).save(); } catch {}
+            try { await (this.store as any).save(); } catch { /* Preserve the original failure and the in-memory operation journal. */ }
             return { status: "RECONCILE_REQUIRED", reason: "首次云端副本结果不明确，禁止盲目重试，需只读对账。" };
         }
     }
@@ -5836,7 +5842,7 @@ export class OneDriveSyncService {
         };
         let onAbort: () => void = () => {};
         const aborted = new Promise<never>((_, reject) => {
-            onAbort = () => reject(controller.signal.reason);
+            onAbort = () => reject(controller.signal.reason instanceof Error ? controller.signal.reason : new Error("OneDrive request aborted"));
             controller.signal.addEventListener("abort", onAbort, { once: true });
         });
         try {
@@ -6013,7 +6019,7 @@ export class OneDriveSyncService {
                 // Preserve both the new original operation and prior history on ambiguous ACK/readback.
                 journal.stage = "RECONCILE_REQUIRED";
                 settings.runAllowed = false; settings.enabled = false; settings.firstSyncCompleted = false;
-                try { await (this.store as any).saveWithIdentityGuard(() => this.assertIndependentCopyScope(archive)); } catch {}
+                try { await (this.store as any).saveWithIdentityGuard(() => this.assertIndependentCopyScope(archive)); } catch { /* Preserve the original failure and the in-memory operation journal. */ }
                 throw error;
             }
             // No phantom binding in memory when the durable write was rejected.
@@ -6107,7 +6113,7 @@ export class OneDriveSyncService {
         const registry = choice.emptyAppRoot
             ? { vaults: [], emptyAppRoot: await this.inspectEmptyAppFolderForSetup(accountId) }
             : await this.readSharedState("vaults/registry.json");
-        if (!Array.isArray(registry?.vaults)) throw new Error("云端注册表已变化，需重新检查。");
+        if (!registry || !Array.isArray(registry.vaults)) throw new Error("云端注册表已变化，需重新检查。");
         const remoteIdentityExists = registry.vaults.some((item: any) => item?.id === choice.id);
         if (remoteIdentityExists !== (choice.mode === "existing")) {
             throw new Error("云端知识库注册身份已变化，需重新选择。");
@@ -6182,7 +6188,7 @@ export class OneDriveSyncService {
         if (this.vaultRegistryCache) return [...this.vaultRegistryCache];
         const payload = await this.readSharedState("vaults/registry.json");
         if (payload !== null) {
-            if (!Array.isArray(payload?.vaults)) {
+            if (!payload || !Array.isArray(payload.vaults)) {
                 throw new Error("云端注册表结构异常，已停止首次连接；不会把未知知识库当作空库。");
             }
             const vaults: RemoteVault[] = [];
@@ -6223,7 +6229,7 @@ export class OneDriveSyncService {
         }
         // Re-read the authoritative registry and its version, never trust an earlier cache.
         const current = await this.readSharedState("vaults/registry.json");
-        if (!Array.isArray(current?.vaults)
+        if (!current || !Array.isArray(current.vaults)
             || JSON.stringify(current.vaults) !== JSON.stringify(expected.vaults)
             || current.vaults.some((item: any) => item?.id === vault.id)) {
             throw new Error("云端注册表内容或知识库身份已变化，禁止覆盖并需要重新对账。");
@@ -6476,7 +6482,7 @@ export class OneDriveSyncService {
                 this.remoteDeltaCache = parsed;
                 return parsed;
             }
-        } catch {}
+        } catch { /* Discard invalid cache data and rebuild from Graph. */ }
         this.remoteDeltaCache = { vaultId, rootId: "", deltaLink: "", nodes: {} };
         return this.remoteDeltaCache;
     }
@@ -6485,13 +6491,13 @@ export class OneDriveSyncService {
         this.remoteDeltaCache = cache;
         try {
             window.localStorage.setItem(this.remoteDeltaCacheKey(), JSON.stringify(cache));
-        } catch {}
+        } catch { /* The in-memory cache remains usable for this session. */ }
     }
 
     private clearRemoteDeltaCache(): void {
         try {
             window.localStorage.removeItem(this.remoteDeltaCacheKey());
-        } catch {}
+        } catch { /* Invalidate the in-memory cache even if browser storage is unavailable. */ }
         this.remoteDeltaCache = null;
     }
 
@@ -7773,7 +7779,7 @@ export class OneDriveSyncService {
         }
     }
 
-    private async readSharedState(path: string, scope?: FirstUploadReadScope): Promise<any | null> {
+    private async readSharedState(path: string, scope?: FirstUploadReadScope): Promise<Record<string, unknown> | null> {
         const response = await this.downloadResponse(`/drive/special/approot:/${encodePath(path)}`, scope);
         scope?.assertCurrent();
         if (response.status === 404) return null;
@@ -7897,7 +7903,7 @@ export class OneDriveSyncService {
 
     async isolateUnconfirmed(): Promise<void> {
         const settings = this.settings();
-        if (settings.confirmed !== true) this.authority.isolate(settings);
+        if (settings.confirmed !== true) await this.authority.isolate(settings);
         await (this.store as any).save();
     }
 

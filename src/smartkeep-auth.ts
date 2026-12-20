@@ -115,7 +115,7 @@ export class SmartKeepAuth {
             await this.store.save();
             try {
                 await this.afterSignIn();
-            } catch {}
+            } catch { /* Account sign-in succeeded. Publishing can be reconciled separately. */ }
             this.finish();
         } catch (error) {
             await this.clearLocal();
@@ -136,7 +136,7 @@ export class SmartKeepAuth {
                     headers: { Authorization: `Bearer ${session.accessToken}` },
                     throw: false,
                 });
-            } catch {}
+            } catch { /* Always clear the local session, even when offline. */ }
         }
         await this.clearLocal();
     }

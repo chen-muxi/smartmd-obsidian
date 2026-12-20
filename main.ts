@@ -15,7 +15,7 @@ export default class SmartMDPlugin extends Plugin {
             this.statusBarItem.onclick = () => {
                 this.runtime?.openSyncStatus();
             };
-        } catch {}
+        } catch { /* The status bar is optional on mobile. */ }
         this.runtime = new SmartMDRuntime(this.app, this, this.statusBarItem);
         await this.runtime.load();
         const settingsTab = new SmartMDSettingsTab(this.app, this, this.runtime);

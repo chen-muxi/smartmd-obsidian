@@ -814,16 +814,16 @@ export class ExternalSyncService {
 
         const active = this.syncJobs.get(id);
         if (active) {
-            let timeout: ReturnType<typeof setTimeout> | undefined;
+            let timeout: number | undefined;
             try {
                 await Promise.race([
                     active.catch(() => undefined),
                     new Promise<void>((_, reject) => {
-                        timeout = setTimeout(() => reject(new Error(localize("这次同步还没结束，规则尚未保存。稍后可再次保存。"))), 4000);
+                        timeout = window.setTimeout(() => reject(new Error(localize("这次同步还没结束，规则尚未保存。稍后可再次保存。"))), 4000);
                     }),
                 ]);
             } finally {
-                clearTimeout(timeout);
+                window.clearTimeout(timeout);
             }
         }
         if (!this.bindings().includes(binding)) throw new Error(localize("同步文件夹已解除绑定。"));
@@ -1047,7 +1047,7 @@ export class ExternalSyncService {
                 const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
                 if (!result?.canceled && result?.filePaths?.[0]) return result.filePaths[0];
             }
-        } catch {}
+        } catch { /* Use directory selection in the web view when the native picker is unavailable. */ }
 
         // Level 2: HTML5 WebkitDirectory 隐式选择器
         try {
@@ -1065,7 +1065,7 @@ export class ExternalSyncService {
                     const fullPath: string = firstFile.path || "";
                     const relativePath: string = firstFile.webkitRelativePath || "";
                     if (fullPath && relativePath) {
-                        const parts = relativePath.split(/[\/\\]/).filter(Boolean);
+                        const parts = relativePath.split(/[/\\]/).filter(Boolean);
                         let root = this.path.resolve(fullPath);
                         for (let i = 1; i < parts.length; i++) root = this.path.dirname(root);
                         // The directory picker must never guess the root using
@@ -1262,13 +1262,15 @@ export class ExternalSyncService {
                             return await digest(currentText) === item.hash;
                         }, true);
                 }
+                const stored = this.app.vault.getAbstractFileByPath(vaultPath);
+                if (!(stored instanceof TFile)) throw new Error(localize("知识库提交后无法找到目标文件"));
                 binding.fileStates[item.relativePath] = {
                     externalHash: item.hash,
                     vaultHash: item.hash,
                     externalMtimeMs: item.mtimeMs,
                     externalSize: item.size,
-                    vaultMtime: (this.app.vault.getAbstractFileByPath(vaultPath) as TFile)?.stat?.mtime,
-                    vaultSize: (this.app.vault.getAbstractFileByPath(vaultPath) as TFile)?.stat?.size,
+                    vaultMtime: stored.stat.mtime,
+                    vaultSize: stored.stat.size,
                     lastDeepHashAt: Date.now(),
                 };
                 progress?.(++completed, files.length);
@@ -2794,7 +2796,7 @@ export class ExternalSyncService {
                     await this.app.vault.cachedRead(file), "vault");
             } catch (error) {
                 binding.lastError = "跨模块删除保护已暂停，但恢复副本保存失败；请核查后重新确认。";
-                try { await (this.store as any).save(); } catch {}
+                try { await (this.store as any).save(); } catch { /* Report the original recovery failure even if the status could not be saved. */ }
                 throw error;
             }
             binding.lastError = "收到其他设备的删除请求，已停在恢复区等待确认。";
@@ -2804,10 +2806,10 @@ export class ExternalSyncService {
         return false;
     }
 
-    markLegacyBindingsPaused(): Promise<void> {
+    async markLegacyBindingsPaused(): Promise<void> {
         for (const binding of this.bindings()) {
             if (binding.confirmed !== true) {
-                this.authority.isolate(binding);
+                await this.authority.isolate(binding);
                 binding.status = "paused";
             }
         }
@@ -2908,7 +2910,7 @@ export class ExternalSyncService {
         }
     }
 
-    private externalObservationError(error: NodeJS.ErrnoException): never {
+    private externalObservationError(this:void, error: NodeJS.ErrnoException): never {
         if (error.code === "ENOENT") throw new ExternalVersionChangedError("文件在读取期间被移动或替换");
         throw error;
     }
@@ -3146,7 +3148,7 @@ export class ExternalSyncService {
                 }
                 // The desktop Vault may index the exclusive create asynchronously.
                 for (let wait = 0; wait < 40 && !this.app.vault.getAbstractFileByPath(vaultPath); wait++) {
-                    await new Promise(resolve => setTimeout(resolve, 25));
+                    await new Promise(resolve => window.setTimeout(resolve, 25));
                 }
             }
             const landed = this.app.vault.getAbstractFileByPath(vaultPath);

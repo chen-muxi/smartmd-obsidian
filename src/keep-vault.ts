@@ -136,7 +136,7 @@ export async function inventory(app: App, state: KeepLibrary, scopes: Scope[], h
                 const path = ref.split("#")[0];
                 if (!path) continue;
                 let decoded = path;
-                try { decoded = decodeURIComponent(path); } catch {}
+                try { decoded = decodeURIComponent(path); } catch { /* Resolve the literal path when percent escapes are malformed. */ }
                 const target = app.metadataCache.getFirstLinkpathDest(decoded,file.path)
                     || app.metadataCache.getFirstLinkpathDest(path,file.path);
                 if (target) dependencies.add(target.path);

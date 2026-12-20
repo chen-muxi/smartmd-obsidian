@@ -103,7 +103,7 @@ export class SmartMDStore {
                         raw = legacyJson;
                     }
                 }
-            } catch {}
+            } catch { /* Continue with plugin settings when legacy data cannot be read. */ }
         }
         this.freshSettings = !raw.suiteV2;
         this.settings = mergeSettings(raw.suiteV2);
@@ -136,8 +136,8 @@ export class SmartMDStore {
         let localProof = "";
         try {
             const physicalRoot = this.currentPhysicalVaultRoot();
-            if (physicalRoot && globalThis.crypto?.subtle) {
-                const digest = await globalThis.crypto.subtle.digest(
+            if (physicalRoot && crypto?.subtle) {
+                const digest = await crypto.subtle.digest(
                     "SHA-256", new TextEncoder().encode(physicalRoot),
                 );
                 const keyHash = Array.from(new Uint8Array(digest))
@@ -392,7 +392,7 @@ export class SmartMDStore {
         try {
             window.localStorage.removeItem(this.localSecretKey(name));
             window.localStorage.removeItem(this.legacyLocalSecretKey(name));
-        } catch {}
+        } catch { /* The secure store is authoritative if browser storage is unavailable. */ }
     }
 
     private async clearSecret(name: string): Promise<void> {
@@ -424,7 +424,7 @@ export class SmartMDStore {
             const keys = [this.localSecretKey(name), this.legacyLocalSecretKey(name)];
             for (const key of keys) window.localStorage.removeItem(key);
             localCleared = keys.every((key) => window.localStorage.getItem(key) === null);
-        } catch {}
+        } catch { /* Leave localCleared false unless absence was verified. */ }
         this.secretCache.delete(name);
         this.compatibilitySecrets.delete(name);
         if (!secureCleared || !localCleared) {
@@ -443,7 +443,7 @@ export class SmartMDStore {
                 this.secretCache.set(name, value);
                 return value;
             }
-        } catch {}
+        } catch { /* Forget the cached value when storage cannot be read. */ }
         this.secretCache.delete(name);
         return "";
     }

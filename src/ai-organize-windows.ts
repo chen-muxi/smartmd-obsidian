@@ -193,7 +193,7 @@ export class WindowsOrganizeVault implements OrganizeVault, OrganizeHistory {
         try {
             await new Promise<void>((resolve, reject) => {
                 const unavailable = () => reject(new Error("此知识库的整理记录正在使用。"));
-                const timer = setTimeout(() => {
+                const timer = window.setTimeout(() => {
                     child.kill();
                     unavailable();
                 }, 7000);
@@ -203,11 +203,11 @@ export class WindowsOrganizeVault implements OrganizeVault, OrganizeHistory {
                 child.stdout.on("data", chunk => {
                     output += String(chunk);
                     if (output.trim() === "LOCKED") {
-                        clearTimeout(timer);
+                        window.clearTimeout(timer);
                         resolve();
                     }
                 });
-                void closed.then(() => clearTimeout(timer));
+                void closed.then(() => window.clearTimeout(timer));
             });
         } catch (error) {
             child.stdin.end();

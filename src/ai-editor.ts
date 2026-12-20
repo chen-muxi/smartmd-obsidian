@@ -142,7 +142,7 @@ export class AIEditorView extends ItemView {
                     this.messages = selected.messages;
                 }
             }
-        } catch {}
+        } catch { /* Start a fresh conversation when local history is unreadable. */ }
         if (!this.sessionId) this.createSession();
         const workspace = this.app.workspace as any;
         const editorChange = workspace.on?.("editor-change", () => this.observeContextChange());

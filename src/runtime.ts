@@ -209,7 +209,7 @@ export class SmartMDRuntime {
             settings.status = "paused";
             try {
                 window.localStorage.removeItem(`smartkeep-connect:onedrive-delta:${settings.vaultId}`);
-            } catch {}
+            } catch { /* Keep the connection paused even when the old cache is inaccessible. */ }
         }
         await (this.store as any).save();
     }
@@ -626,7 +626,7 @@ export class SmartMDRuntime {
             if (!this.feedbackIndicatorsActive) return;
             this.feedbackObserver = new MutationObserver(records => {
                 if (records.some(record => record.type === "attributes" || [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)].some(node =>
-                    node instanceof Element && (node.matches(".nav-file-title,.nav-files-container") || Boolean(node.querySelector(".nav-file-title")))))) schedule();
+                    node.instanceOf(Element) && (node.matches(".nav-file-title,.nav-files-container") || Boolean(node.querySelector(".nav-file-title")))))) schedule();
             });
             this.feedbackObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-path"] });
             this.renderFeedbackDots();
@@ -868,7 +868,7 @@ export class SmartMDRuntime {
         const leaf = existing || this.app.workspace.getRightLeaf(false);
         if (!leaf) return;
         await leaf.setViewState({ type: AI_VIEW_TYPE, active: true });
-        this.app.workspace.revealLeaf(leaf);
+        await this.app.workspace.revealLeaf(leaf);
     }
 
     private findMarkdownEditor(editor: Editor, info: MarkdownFileInfo): MarkdownView | null {
@@ -1049,7 +1049,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         if (this.containerEl.isConnected) {
             this.containerEl.scrollTop = 0;
             this.containerEl.closest(".vertical-tab-content")?.scrollTo(0, 0);
-            this.display();
+            this.update();
         }
     }
 
@@ -1133,7 +1133,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             this.refreshFrame = 0;
             if (!this.containerEl.isConnected) return;
             if (this.activePage === "ai" && !this.aiFormNeedsRefresh()) return;
-            this.display();
+            this.update();
         });
     }
 
@@ -1188,7 +1188,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 this.setActivePage(tab.id);
                 if (tab.id === "traditional" && this.runtime.isSmartKeepSignedIn()) {
                     void this.runtime.publish.refreshSpaces().then(() => {
-                        if (this.activePage === "traditional" && this.containerEl.isConnected) this.display();
+                        if (this.activePage === "traditional" && this.containerEl.isConnected) this.update();
                     });
                 }
             });
@@ -1208,7 +1208,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                     dropdown.setDisabled(true);
                     try {
                         await this.runtime.changeInterfaceLanguage(value);
-                        this.display();
+                        this.update();
                     } catch {
                         dropdown.setValue(this.runtime.store.settings.local.interfaceLanguage);
                         dropdown.setDisabled(false);
@@ -1311,14 +1311,14 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                         else {
                             // Expose a live cancel action while the browser awaits OAuth.
                             const attempt = this.runtime.signInWithDeviceCode();
-                            this.display();
+                            this.update();
                             await attempt;
                         }
                     } catch (error: any) {
                         new Notice(localize("{0}失败：{1}", wasSignedIn ? localize("退出") : localize("登录"), localizeMessage(String(error.message || error))), 8000);
                     }
                     try {
-                        this.display();
+                        this.update();
                     } catch (error) {
                         console.error("SmartMD settings refresh failed", error);
                         new Notice(localize("账号状态已更新，请重新打开插件设置。"), 8000);
@@ -1334,7 +1334,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 .setButtonText(localize("浏览器登录"))
                 .onClick(async () => {
                     const attempt = this.runtime.signIn();
-                    this.display();
+                    this.update();
                     try {
                         await attempt;
                     } catch (error: any) {
@@ -1342,7 +1342,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                             new Notice(localize("微软浏览器授权失败：") + localizeMessage(safeOneDriveError(error)), 8000);
                         }
                     } finally {
-                        this.display();
+                        this.update();
                     }
                 }));
     }
@@ -1373,7 +1373,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                             await this.runtime.signOutSmartKeep();
                         }
                         else await this.runtime.signInSmartKeep();
-                        this.display();
+                        this.update();
                     } catch (error: any) {
                         new Notice(localize("{0}失败：{1}", signedIn ? localize("退出") : localize("登录"), localizeMessage(String(error.message || error))), 8000);
                     }
@@ -1408,11 +1408,12 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             attr: { type: "button" },
         });
         reconcileBtn.disabled = !signedIn;
-        reconcileBtn.addEventListener("click", async () => {
+        reconcileBtn.addEventListener("click", () => {
             reconcileBtn.disabled = true;
             reconcileBtn.setText(localize("正在对账..."));
-            await this.runtime.publish.refreshSpaces();
-            this.display();
+            void this.runtime.publish.refreshSpaces()
+                .catch(error => new Notice(error instanceof Error ? error.message : localize("操作失败，请重试")))
+                .finally(() => this.update());
         });
         spaceSetting.addButton((button) => button.setDisabled(!signedIn).setButtonText(localize("管理")).setCta().onClick(() => this.runtime.publish.openManager()));
     }
@@ -1421,7 +1422,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         if (!this.containerEl.isConnected || !["home","publish"].includes(this.activePage)) return;
         const scroller = this.containerEl.closest(".vertical-tab-content") ?? this.containerEl;
         const top = scroller.scrollTop;
-        this.display();
+        this.update();
         scroller.scrollTop = top;
     }
 
@@ -1498,7 +1499,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                         try {
                             await this.runtime.oneDrive.manualSync();
                         } finally {
-                            this.display();
+                            this.update();
                         }
                     });
             });
@@ -1525,7 +1526,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 .addButton((button) => button.setButtonText(localize("核验原绑定并结算登记")).onClick(async () => {
                     try { await this.runtime.oneDrive.reconcileIdenticalOneDriveRegistration(); }
                     catch (error) { new Notice(localizeMessage(safeOneDriveError(error)), 8000); }
-                    this.display();
+                    this.update();
                 }));
             const original = container.createEl("details");
             original.createEl("summary", { text: localize("查看原批准范围与历史版本") });
@@ -1548,7 +1549,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 try { await this.runtime.oneDrive.recheckOneDriveRemoteIdentities();
                     new Notice(localize("只读核对完成。尚未批准传输。"), 7000);
                 } catch (error: any) { new Notice(localizeMessage(safeOneDriveError(error)), 8000); }
-                finally { this.display(); }
+                finally { this.update(); }
             };
         }
 
@@ -1614,7 +1615,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                                     new Notice(localize("本轮授权未生效：") + localizeMessage(safeOneDriveError(error)), 8000);
                                 } finally {
                                     modal.close();
-                                    this.display();
+                                    this.update();
                                 }
                             };
                         }
@@ -1725,7 +1726,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                                                 } finally {
                                                     confirm.close();
                                                     modal.close();
-                                                    this.display();
+                                                    this.update();
                                                 }
                                             };
                                         };
@@ -1813,7 +1814,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                                         localizeMessage(safeOneDriveError(error)), 8000);
                                 } finally {
                                     modal.close();
-                                    this.display();
+                                    this.update();
                                 }
                             };
                         };
@@ -1859,7 +1860,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                     } catch (error: any) {
                         new Notice(localize("导出失败：") + localizeMessage(safeOneDriveError(error)), 8000);
                     }
-                    this.display();
+                    this.update();
                 };
             }
         }
@@ -1879,7 +1880,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                     if (!window.confirm(localize("微软账号：{0}；云库：{1}；本地库：{2}；设备：{3}\n本次仅共享以下已配置字段（一次有效）：\n{4}\n不共享凭据、提示词、发布空间和设备执行许可。确定独立授权吗？", preview.accountId, preview.vaultId, preview.localVaultId, preview.deviceId, fields))) return;
                     try { await this.runtime.oneDrive.approveOneDriveSettingsSharing(true, preview.scope); }
                     catch (error: any) { new Notice(localizeMessage(safeOneDriveError(error)), 8000); }
-                    this.display();
+                    this.update();
                 }));
 
         if (settings.pendingSharedUploadOperation) {
@@ -1894,7 +1895,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                         new Notice(verified ? localize("已核实原共享内容，后续发送需重新独立批准。") :
                             localize("尚不能核实原操作，继续保留记录并禁止重发。"), 8000);
                     } catch (error: any) { new Notice(localizeMessage(safeOneDriveError(error)), 8000); }
-                    this.display();
+                    this.update();
                 }));
         }
 
@@ -1914,12 +1915,12 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                         } catch (error: any) {
                             new Notice(localize("接收未生效：") + localizeMessage(safeOneDriveError(error)), 8000);
                         }
-                        this.display();
+                        this.update();
                     }))
                 .addButton((button) => button.setButtonText(localize("拒绝此远端变更"))
                     .onClick(async () => {
                         await this.runtime.oneDrive.confirmPendingOneDriveIncomingSharedSettings(false);
-                        this.display();
+                        this.update();
                     }));
         }
 
@@ -1989,7 +1990,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 try {
                     await this.runtime.syncOneDriveFromShortcut();
                 } finally {
-                    this.display();
+                    this.update();
                 }
             };
 
@@ -2065,7 +2066,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 .onChange(async (value) => {
                     if (value !== "manual" && !this.runtime.oneDrive.canRun()) {
                         new Notice(localize("请先恢复同步，再开启自动同步。"), 8000);
-                        this.display();
+                        this.update();
                         return;
                     }
                     try {
@@ -2093,7 +2094,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                         await (this.runtime.store as any).save();
                         new Notice(localize("切换同步模式未成功：") + localizeMessage(safeOneDriveError(error)), 8000);
                     } finally {
-                        this.display();
+                        this.update();
                     }
                 }));
         if (autoMode === "smart") {
@@ -2111,7 +2112,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 .addToggle((toggle) => toggle.setValue(Boolean(settings.onStartup)).onChange(async (value) => {
                     settings.onStartup = value;
                     await (this.runtime.store as any).save();
-                    this.display();
+                    this.update();
                 }));
             new Setting(container)
                 .setName(localize("停止编辑后同步"))
@@ -2119,7 +2120,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 .addToggle((toggle) => toggle.setValue(Boolean(settings.afterSave)).onChange(async (value) => {
                     settings.afterSave = value;
                     await (this.runtime.store as any).save();
-                    this.display();
+                    this.update();
                 }));
             new Setting(container)
                 .setName(localize("定时检查云端"))
@@ -2134,7 +2135,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                     .onChange(async (value) => {
                         settings.intervalMinutes = Number(value);
                         await (this.runtime.store as any).save();
-                        this.display();
+                        this.update();
                     }));
         }
         new Setting(container)
@@ -2154,7 +2155,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
             .addButton((button) => button
                 .setButtonText(localize("添加同步文件夹"))
                 .setCta()
-                .onClick(() => this.runtime.external?.openAddBinding(() => this.display())));
+                .onClick(() => this.runtime.external?.openAddBinding(() => this.update())));
 
         const bindings = this.runtime.external?.bindings() || [];
         const list = container.createDiv({ cls: "smartmd-external-inline-list" });
@@ -2174,14 +2175,14 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                 );
                 if (!confirmed) return;
                 await this.runtime.external?.remove(binding.id);
-                this.display();
+                this.update();
             };
             actions.createEl("button", { text: localize("立即同步") }).onclick = async () => {
                 await this.runtime.external?.syncBinding(binding);
                 this.updateExternalRow(binding);
             };
             actions.createEl("button", { text: localize("⚙️ 筛选规则") }).onclick = () => {
-                this.runtime.external?.openFilterModal(binding, () => this.display());
+                this.runtime.external?.openFilterModal(binding, () => this.update());
             };
             actions.createEl("button", { text: localize("打开恢复区") }).onclick = () => this.runtime.external?.openRecovery(binding.id);
             const toggle = actions.createEl("button");
@@ -2240,7 +2241,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         if (this.aiFormNeedsRefresh()) {
             this.aiSettingsChanged();
             this.aiTestMessage = "模型设置已变化，请重新测试。";
-            this.display();
+            this.update();
             return;
         }
         const revision = this.aiRevision;

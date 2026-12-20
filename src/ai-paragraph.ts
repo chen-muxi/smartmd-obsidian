@@ -52,7 +52,7 @@ function paragraphMarkup(tokens: Tokens.Paragraph["tokens"], text: string, allow
 
 function hasAmbiguousDelimiter(token: Tokens.Generic): boolean {
     let ambiguous = false;
-    walkTokens([token], child => {
+    void walkTokens([token], child => {
         if ((child.type === "code" || child.type === "codespan" || child.type === "html") && /%%|\$\$/.test(child.raw)) {
             ambiguous = true;
         }
@@ -70,7 +70,7 @@ function quoteDelimitersAreClosed(quote: Tokens.Blockquote): boolean {
     if (quote.raw.match(/\[\[[^\n]*?\]\]/g)?.some(link => quoteDelimiter.test(link))) return false;
     if (/(?:^|[^$])\$(?!\$)[^$\n]*%%[^$\n]*\$(?!\$)/m.test(quote.raw)) return false;
     let nestedDelimiter = false;
-    walkTokens([quote], token => {
+    void walkTokens([quote], token => {
         if ((token.type === "link" || token.type === "image" || token.type === "list") && quoteDelimiter.test(token.raw)) {
             nestedDelimiter = true;
         }
@@ -85,8 +85,8 @@ function quoteDelimitersAreClosed(quote: Tokens.Blockquote): boolean {
         const body = row.slice(prefix.length);
         for (const match of body.matchAll(/%%|\$\$/g)) {
             const marker = match[0];
-            const at = match.index!;
-            if (!depth || body[at - 1] === "\\" || body[at - 1] === marker[0] || body[at + marker.length] === marker[0]) return false;
+            const at = match.index ?? -1;
+            if (at < 0 || !depth || body[at - 1] === "\\" || body[at - 1] === marker[0] || body[at + marker.length] === marker[0]) return false;
             const standalone = body.trim() === marker;
             if (open) {
                 if (open.marker !== marker || (marker === "$$" && open.line !== index && (!open.standalone || !standalone))) return false;
@@ -101,7 +101,7 @@ function quoteDelimitersAreClosed(quote: Tokens.Blockquote): boolean {
 
 function hasUnresolvedQuoteDelimiters(token: Tokens.Generic): boolean {
     let unresolved = false;
-    walkTokens([token], child => {
+    void walkTokens([token], child => {
         if (child.type === "blockquote" && quoteDelimiter.test(child.raw) && !quoteDelimitersAreClosed(child as Tokens.Blockquote)) {
             unresolved = true;
         }

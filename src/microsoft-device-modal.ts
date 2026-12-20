@@ -55,7 +55,7 @@ export class MicrosoftDeviceCodeModal extends Modal {
         manual.setAttribute("aria-label", localize("微软验证链接"));
         manual.hidden = true;
         manual.addEventListener("click", () => manual.select());
-        copyLink.addEventListener("click", async () => {
+        const copyVerificationLink = async () => {
             try {
                 await this.writeClipboard(challenge.verificationUri);
                 new Notice(localize("验证链接已复制，请粘贴到浏览器打开。"));
@@ -66,7 +66,8 @@ export class MicrosoftDeviceCodeModal extends Modal {
                 manual.select();
                 new Notice(localize("无法自动复制，请手动复制下方网址。"));
             }
-        });
+        };
+        copyLink.addEventListener("click", () => void copyVerificationLink());
         content.createEl("p", { text: localize("第二步：输入以下设备码并授权") });
         const code = content.createEl("p", { cls: "smartkeep-microsoft-device-user-code" });
         code.createEl("strong", { text: challenge.userCode });

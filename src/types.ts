@@ -331,7 +331,7 @@ export interface ExternalFolderBinding {
     targetPath: string;
     nickname: string;
     paused?: boolean;
-    status: "pending" | "syncing" | "normal" | "active" | "paused" | "offline" | "conflict" | "failed" | string;
+    status: string;
     lastSuccessAt?: number;
     lastSyncTime?: number;
     lastError?: string;
@@ -524,7 +524,7 @@ export function mergeSettings(raw: Partial<SmartMDSettings> | undefined): SmartM
                         && Boolean((oneDrive as any).afterSave ?? (oneDrive as any).syncOnSave)
                         && [1, 5].includes(Number((oneDrive as any).intervalMinutes || 0))
                         ? "smart"
-                        : Boolean((oneDrive as any).enabled) ? "custom" : "manual",
+                        : (oneDrive as any).enabled ? "custom" : "manual",
                 enabled: Boolean((oneDrive as any).enabled),
                 onStartup: Boolean((oneDrive as any).onStartup ?? (oneDrive as any).syncOnStartup),
                 afterSave: Boolean((oneDrive as any).afterSave ?? (oneDrive as any).syncOnSave),

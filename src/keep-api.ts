@@ -53,7 +53,7 @@ async function json(url: string, method: string, body?: unknown, headers: Record
     if (result.status === 204) return {};
     if (result.status < 200 || result.status >= 300) {
         let code = "";
-        try { code = result.json.code || ""; } catch {}
+        try { code = result.json.code || ""; } catch { /* Keep the HTTP status when the error body is not JSON. */ }
         throw new KeepError(result.status, code);
     }
     return result.json;
@@ -109,7 +109,7 @@ export class KeepApi {
             flow:"setup", client_id: client, redirect_uri: callback, state, code_challenge_method: "S256",
             code_challenge: encode(new Uint8Array(digest))
         });
-        const url = base(site) + "/authorize?" + params;
+        const url = base(site) + "/authorize?" + params.toString();
         this.pending = { url, state, verifier, site, expires: Date.now() + 600000 };
         try { window.open(url, "_blank"); }
         catch { /* The waiting screen still offers the same one-time URL. */ }

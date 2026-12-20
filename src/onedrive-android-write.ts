@@ -37,14 +37,15 @@ export async function replaceAndroidBinaryIfUnchanged(
 ): Promise<void> {
     const adapter = vault.adapter as Partial<AndroidBinaryAdapter>;
     const root = getAndroidAppStorageRoot(vault.adapter);
-    const invalidateCache = (file as TFile & { cache?(value: null): void }).cache;
+    const cachedFile = file as TFile & { cache?(value: null): void };
     if (!root || !safeRelative(path) || !/^\.suite-staging\/onedrive\/[a-f0-9-]{36}\/payload\.bin$/.test(stage) ||
         path.startsWith(".") || typeof adapter.queue !== "function" ||
         typeof adapter.getFullPath !== "function" || typeof adapter.reconcileInternalFile !== "function" ||
         typeof adapter.fs?.readBinary !== "function" || typeof adapter.fs.rename !== "function" ||
-        typeof invalidateCache !== "function") {
+        typeof cachedFile.cache !== "function") {
         throw new Error("当前安卓宿主未提供可信的附件原位更新能力。");
     }
+    const invalidateCache = cachedFile.cache.bind(cachedFile);
     const nativePath = (relative: string) => {
         const full = adapter.getFullPath!(relative);
         if (full !== root.slice(root.lastIndexOf("/") + 1) + "/" + relative) {
@@ -67,7 +68,7 @@ export async function replaceAndroidBinaryIfUnchanged(
             throw new Error("安卓附件或知识库已更换，拒绝覆盖。");
         }
         await androidFs.rename(staged, original);
-        invalidateCache.call(file, null);
+        invalidateCache(null);
         await host.reconcileInternalFile(path);
         await host.reconcileInternalFile(stage);
     });

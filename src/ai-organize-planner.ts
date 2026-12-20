@@ -35,7 +35,7 @@ function relativeUrl(from: string, to: string): string {
 }
 
 function wiki(to: string, subpath: string, display?: string): string {
-    if (/[\[\]|#^]/.test(to)) throw new Error("文件名无法用于 Obsidian 内链：" + to);
+    if (/[[\]|#^]/.test(to)) throw new Error("文件名无法用于 Obsidian 内链：" + to);
     return "[[" + stem(to) + subpath + (display ? "|" + display : "") + "]]";
 }
 
@@ -528,7 +528,7 @@ export class OrganizePlanner {
             if (!cache || (cache.frontmatterPosition && intersects(cache.frontmatterPosition)) ||
                 cache.sections?.some(section => ["code", "yaml", "math", "comment"].includes(section.type) && intersects(section.position)) ||
                 [...cache.links || [], ...cache.embeds || []].some(ref => intersects(ref.position)) ||
-                /^\s*---\s*$/m.test(phrase) || /[\[\]`]/.test(phrase)) {
+                /^\s*---\s*$/m.test(phrase) || /[[\]`]/.test(phrase)) {
                 throw new Error("预览中的改写涉及链接、代码或笔记属性：" + action.file.path);
             }
             const replacement = target ? wiki(moves.get(target) || target.path, "", phrase) : action.after!;

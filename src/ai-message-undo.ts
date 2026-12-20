@@ -28,7 +28,7 @@ export class MessageUndoStore {
                 open.result.createObjectStore("notes", { keyPath: ["vaultKey", "id"] }).createIndex("expires", "expires");
             };
             open.onsuccess = () => resolve(open.result);
-            open.onerror = () => reject(open.error);
+            open.onerror = () => reject(open.error ?? new Error("Unable to open the undo database"));
         }).catch(error => {
             this.opening = undefined;
             throw error;
@@ -41,7 +41,7 @@ export class MessageUndoStore {
             const transaction = database.transaction("notes", mode);
             const request = run(transaction.objectStore("notes"));
             transaction.oncomplete = () => resolve(request.result);
-            transaction.onabort = () => reject(transaction.error ?? request.error);
+            transaction.onabort = () => reject(transaction.error ?? request.error ?? new Error("Undo transaction aborted"));
         });
     }
 
@@ -71,7 +71,7 @@ export class MessageUndoStore {
                 }
             };
             transaction.oncomplete = () => resolve();
-            transaction.onabort = () => reject(transaction.error ?? request.error);
+            transaction.onabort = () => reject(transaction.error ?? request.error ?? new Error("Undo transaction aborted"));
         });
     }
 }
