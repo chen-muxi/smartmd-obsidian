@@ -1119,6 +1119,9 @@
 
 .smartmd-preview-list { white-space: pre-wrap; max-height: 50vh; overflow-y: auto; }
 
+pre.smartmd-keep-detail { white-space: pre-wrap; }
+textarea.smartmd-merge-input { width: 100%; }
+
 .smartmd-keep-state {
     padding: var(--size-4-3);
     border-radius: var(--radius-m);

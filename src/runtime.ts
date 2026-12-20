@@ -1349,7 +1349,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
         const auth = this.runtime.smartkeepAuth;
         const region = signedIn ? auth.activeRegion() : auth.preferredRegion();
         const connected = this.legacyPaused;
-        container.createEl("h2", { text: localize("分享发布") });
+        new Setting(container).setClass("smartmd-settings-section-title").setName(localize("分享发布")).setHeading();
         container.createEl("p", { text: connected
             ? localize("已连接 SmartKeep，分享发布已暂停。原链接仍有效，可管理和撤回。断开后请重新确认发布范围。")
             : localize("无需开启同步，可搭配 OneDrive。所有知识库共用 3 个发布空间。") });

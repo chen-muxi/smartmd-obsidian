@@ -318,7 +318,7 @@ export class LibraryControls {
                     modal.titleEl.setText(r.path);
                     new Setting(modal.contentEl).addButton(btn=>btn.setButtonText(localize("复制正文"))
                         .onClick(()=>void navigator.clipboard.writeText(text).catch(report)));
-                    modal.contentEl.createEl("pre",{text}).style.whiteSpace = "pre-wrap";
+                    modal.contentEl.createEl("pre",{text,cls:"smartmd-keep-detail"});
                     modal.open();
                 })));
         }
@@ -361,7 +361,7 @@ export class LibraryControls {
                     const merge = modal.contentEl.createEl("textarea");
                     merge.value = local;
                     merge.rows = 10;
-                    merge.style.width = "100%";
+                    merge.addClass("smartmd-merge-input");
                     merge.setAttribute("aria-label",localize("手动合并正文"));
                     merge.hidden = true;
                     const submit = (label:string,body:string)=>action(async()=>{
