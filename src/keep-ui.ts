@@ -3,7 +3,7 @@ import { App, Modal, Notice, Setting, setIcon } from "obsidian";
 import { ConfirmModal, PublishService } from "./publish";
 import { KeepSync } from "./keep-sync";
 import { allowedPath, KeepLibrary, AccessKind, PublishRange, Scope, contains } from "./keep-vault";
-import { id } from "./keep-api";
+import { id, LibraryOption, SetupUI } from "./keep-api";
 
 export function report(error: unknown) {
     new Notice(error instanceof Error ? error.message : localize("操作失败，请重试"), 7000);
@@ -11,6 +11,48 @@ export function report(error: unknown) {
 
 export class LibraryControls {
     constructor(private app: App, private sync: KeepSync, private drafts?:PublishService, private resumeDrive?:()=>void) {}
+
+    setup():SetupUI & {approved?:string} {
+        const vaultName = this.app.vault.getName();
+        const ui:SetupUI & {approved?:string} = {
+            vaultName,
+            choose: options=>new Promise<LibraryOption|"new"|null>(resolve=>{
+                const dialog = new Modal(this.app);
+                dialog.titleEl.setText(localize("选择要同步的 SmartKeep 知识库"));
+                dialog.contentEl.createEl("p",{text:localize("当前库 ")+vaultName});
+                const list = dialog.contentEl.createDiv({cls:"smartmd-android-vault-choices"});
+                for (const option of options) {
+                    const duplicate = options.some(o=>o!==option && o.name===option.name);
+                    const button = list.createEl("button",{cls:"smartmd-android-vault-choice",
+                        text:option.name+(duplicate ? " · "+option.library_id : "")});
+                    button.onclick = ()=>{resolve(option); dialog.close();};
+                }
+                const actions = dialog.contentEl.createDiv({cls:"smartmd-modal-actions"});
+                actions.createEl("button",{text:localize("取消")}).onclick = ()=>dialog.close();
+                actions.createEl("button",{text:localize("将当前库作为独立副本同步")}).onclick = ()=>{resolve("new"); dialog.close();};
+                dialog.onClose = ()=>resolve(null);
+                dialog.open();
+            }),
+            approve: async(name,rows,site)=>{
+                const header = localize("当前库 ")+vaultName+"\nSmartKeep · smartkeep."+site+" · "+name+"\n\n";
+                if (this.sync.state) return this.confirm(header+localize("重新授权"));
+                const preview = await this.sync.setupPreview(site,rows);
+                if (preview.blocked) {
+                    await this.confirm(header+localize("存在无法自动合并的项目。请先核对清单，暂未同步。\n")+preview.summary);
+                    return false;
+                }
+                const warning = localize("确认后暂停本库的 OneDrive 和「分享发布」自动更新，已有链接保留。后续编辑和删除会同步，已分享目录内新增笔记将继承分享权限。");
+                if (!await new Promise<boolean>(resolve=>new ConfirmModal(this.app,localize("首次同步预览"),
+                    header+warning+"\n\n"+preview.summary,localize("确认并开始同步"),resolve).open())) return false;
+                if (this.app.vault.getName()!==vaultName || this.sync.state ||
+                    (await this.sync.setupPreview(site,rows)).fingerprint!==preview.fingerprint)
+                    throw new Error(localize("本地内容已变化，请重新预览"));
+                ui.approved = preview.fingerprint;
+                return true;
+            }
+        };
+        return ui;
+    }
 
     private confirm(message: string) {
         return new Promise<boolean>(resolve =>
@@ -213,7 +255,7 @@ export class LibraryControls {
         const waiting = sync.api.pendingSite;
         if (waiting) {
             new Setting(container).setName(localize("等待浏览器授权") + " · smartkeep." + waiting)
-                .setDesc(localize("在浏览器中选择知识库并允许连接，提示时打开 Obsidian。未弹出浏览器可复制链接到本机浏览器。请勿转发。"))
+                .setDesc(localize("在浏览器中登录并授权，返回 Obsidian 后选择云端库。浏览器未打开时可复制链接，请勿转发。"))
                 .addButton(b=>b.setButtonText(localize("复制授权链接")).onClick(async()=>{
                     const url = sync.api.authorizationUrl;
                     if (!url) return;
@@ -255,11 +297,11 @@ export class LibraryControls {
             }
             const privacy = intro.createDiv({ cls: "smartmd-connect-privacy" });
             privacy.createDiv({ text: localize("同步默认私密。已分享目录内的新笔记会继承该目录的权限。") });
-            privacy.createDiv({ text: localize("授权后，本库的 OneDrive 和「分享发布」自动更新会暂停，原链接仍有效。预览并确认后才会同步修改和删除。") });
+            privacy.createDiv({ text: localize("确认后暂停本库的 OneDrive 和「分享发布」自动更新，已有链接保留。后续编辑和删除会同步，已分享目录内新增笔记将继承分享权限。") });
             const login = intro.createEl("button", { cls: "mod-cta", text: localize("登录 SmartKeep") });
             login.type = "button";
             login.addEventListener("click", action(() => sync.api.authorize(sync.api.preferredSite(),expired)));
-            intro.createEl("p", { cls: "smartmd-connect-hint", text: localize("登录后可新建云端库。连接已有云端库时，建议从空的本地库开始。") });
+            intro.createEl("p", { cls: "smartmd-connect-hint", text: localize("直接同步当前知识库。首次使用会沿用当前库名，换设备时选择已有云端库，核对预览后合并。") });
         }
         if (s) {
             const info = new Setting(container).setClass("smartmd-keep-state").setName(sync.summary);
@@ -390,10 +432,10 @@ export class LibraryControls {
                 else new Notice(localize("请先打开一篇 Markdown 笔记"));
             }))
             .addButton(b => b.setButtonText(localize("整个库")).onClick(() => this.publish({ kind:"vault", path:"" })));
-        new Setting(container).setName(localize("设备连接")).setDesc(localize("重新授权时请选择同一站点和知识库。"))
+        new Setting(container).setName(localize("知识库连接")).setDesc(localize("重新授权会沿用当前站点和云端库。"))
             .addButton(b => b.setButtonText(localize("重新授权")).setDisabled(sync.busy || !!waiting).onClick(action(() => sync.api.authorize(s.site,expired))))
             .addButton(b => b.setButtonText(localize("断开本机")).setDisabled(sync.busy).onClick(action(async () => {
-                if (await this.confirm(localize("停止本机连接并清除设备凭据，保留现有分享及本地文件。OneDrive 和分享发布需手动确认恢复。"))) await sync.disconnect();
+                if (await this.confirm(localize("停止当前知识库在本机的同步，保留已有分享和两端文件。OneDrive 和分享发布需手动恢复。"))) await sync.disconnect();
             })));
         for (const range of s.releases) {
             const label = range.access==="protected" ? localize("提取码保护") : range.access==="public" ? localize("公开链接") : localize("权限待刷新");

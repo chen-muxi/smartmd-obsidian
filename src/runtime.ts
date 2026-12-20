@@ -299,12 +299,14 @@ export class SmartMDRuntime {
                 if (this.keep.api.handleAction(params)) return;
                 if (this.keep.busy || this.oneDrive.isBusy() || this.organizeActive) throw new Error(localize("请等待当前同步完成后再连接"));
                 if (this.store.switchingKeep) throw new Error(localize("请等待当前同步完成后再连接"));
+                const setup = this.libraryControls.setup();
                 const unlock = this.publish.lockOrganizerWrites();
                 this.store.switchingKeep = true;
                 try {
                     this.updateStatusBarLanguage();
                     this.settingsTab?.refreshKeepView();
-                    const state = await this.keep.api.connect(params);
+                    const state = await this.keep.api.connect(params,setup);
+                    if (!state) return;
                     if (state.mode === "B") {
                         await this.publish.pauseLegacySpaces();
                         if (this.supportsOneDrive) await this.oneDrive.pause();
@@ -314,10 +316,12 @@ export class SmartMDRuntime {
                 } finally {
                     this.store.switchingKeep = false;
                     unlock();
+                    this.settingsTab?.refreshKeepView();
                 }
                 this.keep.connectionChanged();
                 this.openSettingsTab("publish");
-                if (this.keep.firstSync && this.keep.state?.paused)
+                if (setup.approved) await this.keep.run(async()=>false,undefined,setup.approved);
+                else if (this.keep.firstSync && this.keep.state?.paused)
                     new Notice(localize("已连接 SmartKeep。请点「预览并启用」，确认前不会上传笔记。"));
             } catch (error) {
                 this.updateStatusBarLanguage();

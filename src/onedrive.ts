@@ -55,7 +55,7 @@ type RemoteVault = {
     updatedAt: number;
     registrationOpId?: string;
     registerIdentical?: boolean;
-    mergeAndroid?: boolean;
+    mergeExisting?: boolean;
 };
 
 type SyncPreviewItem = {
@@ -78,7 +78,8 @@ type SyncPreview = {
     unknownPaths: string[];
     unexpectedNewTarget: boolean;
     identity?: { accountId: string; localVaultId: string; cloudVaultId: string };
-    androidCloudVaultName?: string;
+    previewCloudName?: string;
+    replacements?: string[];
     creatingCloudVault?: boolean;
     items?: Record<string, SyncPreviewItem>;
     priorHistoryCount?: number;
@@ -127,14 +128,14 @@ async function contentHash(value: string): Promise<string> {
 interface PreparedSync {
     local: LocalFile[];
     allRemote: RemoteFile[];
-    androidMerge?: Map<string, { action: "upload" | "download" | "same"; localHash?: string; remoteHash?: string }>;
+    firstMergePlan?: Map<string, { action: "upload" | "download" | "same"; localHash?: string; remoteHash?: string }>;
 }
 
 type PendingFirstChoice = {
     id: string;
     name: string;
     mode: "new" | "existing";
-    mergeAndroid?: boolean;
+    mergeExisting?: boolean;
     emptyAppRoot?: string;
 };
 
@@ -223,21 +224,21 @@ export class SyncPreviewModal extends Modal {
     }
 
     onOpen(): void {
-        this.titleEl.setText(localize(this.preview.creatingCloudVault ? "新建 OneDrive 知识库预览" : "首次同步预览"));
-        const androidPreview = this.preview.androidCloudVaultName !== undefined;
+        this.titleEl.setText(localize(this.preview.creatingCloudVault ? "首次上传预览" : "首次同步预览"));
+        const compactPreview = this.preview.previewCloudName !== undefined;
         const tipText = this.preview.finishFirstUploadOnly
             ? localize("已核验首次上传的全部文件。确认只完成绑定，本次不传输文件。之后的本地改动会留给下一次同步。")
             : this.preview.resumedFirstUpload
             ? localize("已核验云端已上传文件。请检查待上传清单；确认后只上传尚未提交的文件。")
-            : androidPreview
+            : compactPreview
             ? localize("核对上传和下载清单，确认后开始同步。首次同步不会删除文件。")
             : this.commitEnabled
             ? localize("请核对文件范围。点击【确认并开始同步】将正式执行首次双向无损同步；取消或关闭窗口不会对本地或云端做任何修改。")
             : localize("当前属于只读检查阶段，仅供核对文件范围。正式首次同步尚未开放，无法创建、上传、下载或删除任何文件。");
         this.contentEl.createEl("p", { text: localizeMessage(tipText) });
-        if (androidPreview) {
-            this.contentEl.createEl("p", { text: localize("此手机：{0}", this.app.vault.getName()) });
-            this.contentEl.createEl("p", { text: localize("OneDrive：{0}", this.preview.androidCloudVaultName) });
+        if (compactPreview) {
+            this.contentEl.createEl("p", { text: localize("当前知识库：{0}", this.app.vault.getName()) });
+            this.contentEl.createEl("p", { text: localize("OneDrive：{0}", this.preview.previewCloudName) });
         } else if (this.preview.identity) {
             const identity = this.preview.identity;
             this.contentEl.createEl("p", { text:
@@ -246,18 +247,18 @@ export class SyncPreviewModal extends Modal {
                 localize("本地 Vault ID：") + redactOneDriveText(identity.localVaultId) +
                 localize("；云端知识库 ID：") + redactOneDriveText(identity.cloudVaultId) });
         }
-        if (this.preview.priorHistoryCount && !androidPreview) this.contentEl.createEl("p", { text:
+        if (this.preview.priorHistoryCount) this.contentEl.createEl("p", { text:
             localize("本次明确选择保留本地并创建全新独立云副本；旧 ") + this.preview.priorHistoryCount +
             localize(" 项文件基线及完成历史会保留在本机归档。新副本完整核验前旧基线不清空；旧云库不修改，旧许可不能继承。") });
-        if (androidPreview) {
-            this.renderAndroidFiles();
+        if (compactPreview) {
+            this.renderPreviewFiles();
         } else {
             this.renderDetailedFiles();
         }
         const unresolved =
             this.preview.unknownPaths.length > 0 || this.preview.unexpectedNewTarget;
         if (unresolved) this.contentEl.createEl("p", {
-            text: androidPreview
+            text: compactPreview
                 ? localize("暂时无法同步。请返回后重试。")
                 : this.preview.unexpectedNewTarget
                 ? localize("拟新建的云端目标已有未登记内容，不能按全新空库提交；请重新检查云端身份。")
@@ -273,7 +274,7 @@ export class SyncPreviewModal extends Modal {
             this.submitted = true;
             this.close();
             new Notice(this.preview.finishFirstUploadOnly ? localize("SmartMD: 正在复核已上传文件。")
-                : androidPreview ? localize("正在检查文件，请稍等…")
+                : compactPreview ? localize("正在检查文件，请稍等…")
                 : localize("SmartMD: 正在复核首次同步计划，复核通过后才会开始传输。"), 5000);
             try {
                 const success = await this.proceed((message) => {
@@ -284,7 +285,7 @@ export class SyncPreviewModal extends Modal {
                 });
                 if (success) {
                     new Notice(this.preview.finishFirstUploadOnly ? localize("SmartMD: 已完成绑定，可以开始下一次同步。")
-                        : androidPreview ? localize("首次同步完成")
+                        : compactPreview ? localize("首次同步完成")
                         : localize("SmartMD: 首次同步完成！所有笔记已就绪。"), 6000);
                 }
             } catch (error: any) {
@@ -295,10 +296,17 @@ export class SyncPreviewModal extends Modal {
         };
     }
 
-    private renderAndroidFiles(): void {
+    private renderPreviewFiles(): void {
+        const replacing = new Set(this.preview.replacements);
+        if (replacing.size) {
+            this.contentEl.createEl("p", { text: localize("同名文件内容不同，保留修改时间较新的版本；时间相同时以 OneDrive 为准。覆盖前会把旧版保存到本机恢复区。") });
+        }
         const groups: Array<[string, string[]]> = [
-            ["上传到 OneDrive", this.preview.uploadPaths],
-            ["下载到这台手机", this.preview.downloadPaths],
+            ["用本地版本更新 OneDrive", this.preview.uploadPaths.filter(path => replacing.has(path))],
+            ["用 OneDrive 版本更新本地", this.preview.downloadPaths.filter(path => replacing.has(path))],
+            ["内容一致，不重复传输", this.preview.samePaths],
+            ["上传到 OneDrive", this.preview.uploadPaths.filter(path => !replacing.has(path))],
+            ["下载到当前知识库", this.preview.downloadPaths.filter(path => !replacing.has(path))],
             ["这次跳过", this.preview.skippedPaths],
             ["暂时无法检查", this.preview.unknownPaths],
         ];
@@ -310,8 +318,8 @@ export class SyncPreviewModal extends Modal {
             const files = section.createEl("ul");
             for (const path of paths) files.createEl("li", { text: redactOneDriveText(path) });
         }
-        if (groups.every(([, paths]) => paths.length === 0) && !this.preview.unexpectedNewTarget) {
-            this.contentEl.createEl("p", { text: localize("两边文件一致，可以直接连接。") });
+        if (!this.preview.samePaths.length && groups.every(([, paths]) => paths.length === 0) && !this.preview.unexpectedNewTarget) {
+            this.contentEl.createEl("p", { text: localize("本次没有需要传输的文件。") });
         }
     }
 
@@ -375,7 +383,7 @@ export class SyncPreviewModal extends Modal {
     }
 }
 
-function androidVaultDisplayName(vault: Pick<RemoteVault, "name" | "id">, vaults: RemoteVault[]): string {
+function cloudVaultDisplayName(vault: Pick<RemoteVault, "name" | "id">, vaults: RemoteVault[]): string {
     const label = vault.name || localize("未命名知识库");
     const hasSameName = vaults.some(other => other.id !== vault.id &&
         (other.name || localize("未命名知识库")) === label);
@@ -390,57 +398,18 @@ class VaultSelectionModal extends Modal {
         private choose: (choice: RemoteVault | "new" | null) => void,
         private readonly eligibleReceiver = false,
         private readonly allowDesktopRegistration = false,
-        private readonly allowAndroidMerge = false,
+        private readonly allowFirstMerge = false,
     ) {
         super(app);
     }
 
     onOpen(): void {
-        if (Platform.isAndroidApp) {
-            this.renderAndroidChoices();
-            return;
-        }
-        this.titleEl.setText(localize("选择云端知识库"));
-        this.contentEl.createEl("p", {
-            text: localize("本地与云端知识库按各自 ID 区分，同名不等于同一份。默认暂不同步；登录和选择均不授权传输、创建或删除。"),
-        });
-        this.contentEl.createEl("button", { text: localize("暂不同步（默认）") }).onclick = () => this.close();
-        this.contentEl.createEl("button", {
-            text: localize("保留本地，创建新的云端副本"),
-            cls: "mod-cta",
-        }).onclick = () => this.finish("new");
-        for (const vault of this.vaults) {
-            const item = this.contentEl.createDiv({ cls: "smartmd-card" });
-            item.createEl("h3", { text: vault.name || localize("未命名知识库") });
-            item.createEl("p", { text: localize("云端 ID：") + vault.id });
-            const receive = item.createEl("button", { text: localize("使用云端，下载成另一份本地知识库") });
-            // P1-DEC-02-R1: allow a verified independent, history-free Windows
-            // Vault. Selection is still READ-ONLY, not execution consent.
-            receive.disabled = !this.eligibleReceiver;
-            if (this.eligibleReceiver) receive.onclick = () => this.finish(vault);
-            if (this.allowDesktopRegistration) {
-                item.createEl("button", { text: localize("高级：仅登记完全一致的内容") }).onclick =
-                    () => this.finish({ ...vault, registerIdentical: true });
-                item.createEl("p", { text: localize("高级同内容登记另行核对双端全文，仅在全范围一致并最终确认后记录本机基线，不传正文、不删除、不自动同步。") });
-            }
-            item.createEl("p", {
-                text: this.eligibleReceiver
-                    ? localize("当前本地知识库已核实独立且无旧文件/同步历史。请先查看下载预览，再明确确认；不会新建另一份云端知识库。")
-                    : localize("当前本地知识库未通过完整的独立空库与历史核验；为保护已有资料，暂不开放此操作。"),
-            });
-        }
-        this.contentEl.createEl("button", {
-            text: localize("两份都保留，不合并"),
-        }).onclick = () => this.close();
-    }
-
-    private renderAndroidChoices(): void {
-        const canConnect = this.eligibleReceiver || this.allowAndroidMerge;
+        const canConnect = this.eligibleReceiver || this.allowFirstMerge;
         this.titleEl.setText(localize("选择要同步的 OneDrive 知识库"));
         if (this.vaults.length > 0) {
             this.contentEl.createEl("p", { text: canConnect
-                ? localize("选中电脑正在同步的知识库。下一步会先显示「{0}」的同步预览。", this.app.vault.getName())
-                : localize("这个手机知识库暂时无法连接。请先检查它原来的同步设置。") });
+                ? localize("选择要与「{0}」同步的 OneDrive 知识库。确认预览后才会传输文件。", this.app.vault.getName())
+                : localize("当前知识库暂时无法连接。请先核对原来的同步设置。") });
         } else {
             this.contentEl.createEl("p", { text: localize("这个微软账号下还没有 SmartMD 云端知识库。") });
         }
@@ -448,18 +417,25 @@ class VaultSelectionModal extends Modal {
         for (const vault of this.vaults) {
             const button = list.createEl("button", { cls: "smartmd-android-vault-choice" });
             button.disabled = !canConnect;
-            button.createSpan({ cls: "smartmd-android-vault-name", text: androidVaultDisplayName(vault, this.vaults) });
+            if (this.allowDesktopRegistration) {
+                const advanced = list.createEl("details");
+                advanced.createEl("summary", { text: localize("高级：仅登记完全一致的内容") });
+                advanced.createEl("p", { text: localize("高级同内容登记另行核对双端全文，仅在全范围一致并最终确认后记录本机基线，不传正文、不删除、不自动同步。") });
+                advanced.createEl("button", { text: cloudVaultDisplayName(vault, this.vaults) }).onclick =
+                    () => this.finish({ ...vault, registerIdentical: true });
+            }
+            button.createSpan({ cls: "smartmd-android-vault-name", text: cloudVaultDisplayName(vault, this.vaults) });
             if (canConnect) {
                 button.createSpan({ cls: "smartmd-android-vault-detail", text: this.eligibleReceiver
                     ? localize("预览下载到当前知识库")
                     : localize("预览双向同步") });
-                button.onclick = () => this.finish({ ...vault, mergeAndroid: this.allowAndroidMerge });
+                button.onclick = () => this.finish({ ...vault, mergeExisting: this.allowFirstMerge });
             }
         }
         const actions = this.contentEl.createDiv({ cls: "modal-button-container" });
         actions.createEl("button", { text: localize("取消") }).onclick = () => this.close();
         actions.createEl("button", {
-            text: localize("在 OneDrive 新建知识库"),
+            text: localize("将当前库作为独立副本同步"),
             cls: this.vaults.length === 0 ? "mod-cta" : undefined,
         }).onclick = () => this.finish("new");
     }
@@ -1419,7 +1395,7 @@ export class OneDriveSyncService {
         const local: any = (this.store as any).settings.local;
         const accountId = String(local.microsoftAccountId || "");
         return Boolean(accountId && s.confirmed === true
-            && (s.firstSyncCompleted === true || this.androidFirstMergeIsTrusted(accountId, s.vaultId))
+            && (s.firstSyncCompleted === true || this.firstMergeIsTrusted(accountId, s.vaultId))
             && s.runAllowed === false
             && s.enabled === false
             && s.confirmationAccountId === accountId
@@ -2548,7 +2524,7 @@ export class OneDriveSyncService {
         if (status === "stopping") return "正在停止…";
         if (status === "syncing" || this.running) return "同步中…";
         if (this.preparing) return "检查中…";
-        if (Platform.isAndroidApp && !this.settings().firstSyncCompleted) return "开始同步";
+        if (!this.settings().firstSyncCompleted) return "开始同步";
         return "立即同步";
     }
 
@@ -2723,9 +2699,9 @@ export class OneDriveSyncService {
             if (!choice) return false;
             this.previewVaultId = choice.id;
             if (this.identicalRegistrationRequested) return await this.performIdenticalRegistrationPreview(choice.id);
-            const mergeAndroid = choice.mergeAndroid === true;
-            if (mergeAndroid) {
-                if (!this.androidFirstMergeIsTrusted(initialAccount, choice.id) && !this.canStartAndroidFirstMerge(initialAccount)) {
+            const mergeExisting = choice.mergeExisting === true;
+            if (mergeExisting) {
+                if (!this.firstMergeIsTrusted(initialAccount, choice.id) && !this.canStartFirstMerge(initialAccount)) {
                     throw new Error(localize("当前知识库已有同步历史或身份已变化，请重新核对。"));
                 }
             } else await this.assertFirstReceiverIdentity(choice, initialAccount);
@@ -2735,12 +2711,12 @@ export class OneDriveSyncService {
             }
             const local = prepared.local;
             const allRemote = prepared.remote;
-            const resumingReceiver = choice.mode === "existing" && !mergeAndroid &&
+            const resumingReceiver = choice.mode === "existing" && !mergeExisting &&
                 this.incompleteFirstReceiverScope(initialAccount, choice.id);
             if (resumingReceiver) {
                 await this.assertIncompleteFirstReceiverFiles(
                     initialAccount, choice.id, local, allRemote);
-            } else if (choice.mode === "existing" && !mergeAndroid &&
+            } else if (choice.mode === "existing" && !mergeExisting &&
                 (local.length > 0 || Object.keys(settings.fileStates || {}).length > 0 ||
                  ((this.store as any).settings.local.recoveryEntries || []).length > 0)) {
                 throw new Error("云端是另一份独立知识库。请在独立且严格验空的 Vault 中连接；已接收过一部分的库必须有可信原绑定与历史记录，禁止未经核对直接覆盖。");
@@ -2763,15 +2739,15 @@ export class OneDriveSyncService {
                 const counterpart = remoteMap.get(item.path);
                 if (!counterpart) continue;
                 try {
-                    const localContent = mergeAndroid
+                    const localContent = mergeExisting
                         ? await this.app.vault.adapter.readBinary(item.path)
                         : await this.app.vault.readBinary(item.file);
-                    if (mergeAndroid && await this.sha256Bytes(localContent) !== localFingerprints.get(item.path)) {
+                    if (mergeExisting && await this.sha256Bytes(localContent) !== localFingerprints.get(item.path)) {
                         throw new Error(localize("本机文件在同步时变化，请重新同步。"));
                     }
                     const remoteContent = await this.remoteBytes(counterpart);
                     if (remoteContent.byteLength !== counterpart.size) throw new Error("OneDrive file size changed");
-                    if (mergeAndroid) plannedRemoteHashes.set(item.path, await this.sha256Bytes(remoteContent));
+                    if (mergeExisting) plannedRemoteHashes.set(item.path, await this.sha256Bytes(remoteContent));
                     if (sameBytes(localContent, remoteContent)) samePaths.push(item.path);
                     else if (await this.oneDriveVersionWins(item.path, item.mtime, counterpart)) downloadPaths.push(item.path);
                     else uploadPaths.push(item.path);
@@ -2791,8 +2767,8 @@ export class OneDriveSyncService {
             const allRemoteMap = new Map(allRemote.map((item) => [item.path, item]));
             // Reuse the already byte-verified snapshot: do not read excluded
             // configuration, recovery content or oversized bodies for display.
-            const androidMerge: PreparedSync["androidMerge"] = mergeAndroid ? new Map() : undefined;
-            if (androidMerge) {
+            const firstMergePlan: PreparedSync["firstMergePlan"] = mergeExisting ? new Map() : undefined;
+            if (firstMergePlan) {
                 const skipped = new Set(skippedPaths);
                 const exactPaths = new Map<string, { path: string; isFile: boolean; included: boolean }>();
                 const inventory = [
@@ -2845,7 +2821,7 @@ export class OneDriveSyncService {
                                 continue;
                             }
                         }
-                        androidMerge.set(path, { action, localHash: localFingerprints.get(path), remoteHash });
+                        firstMergePlan.set(path, { action, localHash: localFingerprints.get(path), remoteHash });
                     }
                     // A path excluded on either side should not appear in an approved transfer.
                     for (let i = paths.length - 1; i >= 0; i--) {
@@ -2890,8 +2866,10 @@ export class OneDriveSyncService {
                 unexpectedNewTarget: choice.mode === "new" && allRemote.length > 0,
                 identity: { accountId: initialAccount,
                     localVaultId: prepared.snapshot.localVaultId, cloudVaultId: choice.id },
-                androidCloudVaultName: Platform.isAndroidApp
-                    ? androidVaultDisplayName(choice, this.vaultRegistryCache ?? []) : undefined,
+                replacements: firstMergePlan ? [...firstMergePlan].filter(([, plan]) =>
+                    plan.action !== "same" && plan.localHash && plan.remoteHash).map(([path]) => path) : [],
+                previewCloudName: Platform.isAndroidApp || (Platform.isDesktopApp && Platform.isWin)
+                    ? cloudVaultDisplayName(choice, this.vaultRegistryCache ?? []) : undefined,
                 creatingCloudVault: choice.mode === "new",
                 items,
                 priorHistoryCount: choice.mode === "new" ? Object.keys(settings.fileStates || {}).length : 0,
@@ -2904,8 +2882,8 @@ export class OneDriveSyncService {
                     async (reportProgress) => {
                         assertFirstGrantCurrent();
                         await this.assertFirstConnectionSnapshotFresh(prepared.snapshot);
-                        if (mergeAndroid) {
-                            if (!this.androidFirstMergeIsTrusted(initialAccount, choice.id) && !this.canStartAndroidFirstMerge(initialAccount)) {
+                        if (mergeExisting) {
+                            if (!this.firstMergeIsTrusted(initialAccount, choice.id) && !this.canStartFirstMerge(initialAccount)) {
                                 throw new Error(localize("当前知识库已有同步历史或身份已变化，请重新核对。"));
                             }
                         } else if (choice.mode === "existing") {
@@ -2983,11 +2961,11 @@ export class OneDriveSyncService {
                             return true;
                         }
                         if (choice.mode !== "existing" ||
-                            (!mergeAndroid && !resumingReceiver && (this.localFiles().length ||
+                            (!mergeExisting && !resumingReceiver && (this.localFiles().length ||
                                 Object.keys(settings.fileStates || {}).length))) {
                             throw new Error("不具备可信独立空库或已核验的首次接收续传条件");
                         }
-                        if (Platform.isAndroidApp) assertFirstGrantCurrent();
+                        assertFirstGrantCurrent();
                         const beforeBinding = {
                             confirmed: settings.confirmed, runAllowed: settings.runAllowed,
                             vaultId: settings.vaultId, confirmationVaultId: settings.confirmationVaultId,
@@ -3001,7 +2979,7 @@ export class OneDriveSyncService {
                         settings.confirmationVaultId = choice.id;
                         settings.confirmationAccountId = initialAccount;
                         settings.vaultName = choice.name;
-                        if (mergeAndroid) settings.androidFirstMerge = {
+                        if (mergeExisting) settings.androidFirstMerge = {
                             accountId: initialAccount, cloudVaultId: choice.id,
                             proofId: settings.installationProofId!, deviceId: settings.deviceId,
                         };
@@ -3016,7 +2994,7 @@ export class OneDriveSyncService {
                         this.activeFirstReceiverResume = resumingReceiver;
                         this.setActiveFirstSyncTicket("manual-first-sync-" + Date.now());
                         return await this.sync(true, {
-                            local, allRemote, androidMerge,
+                            local, allRemote, firstMergePlan,
                         }, reportProgress);
                     },
                     resolve,
@@ -3414,7 +3392,7 @@ export class OneDriveSyncService {
             );
 
             const firstSyncMatches = new Map<string, boolean>();
-            if (firstSync && !prepared?.androidMerge) {
+            if (firstSync && !prepared?.firstMergePlan) {
                 const candidates = [...allPaths].filter((path) => localMap.has(path) && remoteMap.has(path) && !previous[path]);
                 let cursor = 0;
                 let completed = 0;
@@ -3509,7 +3487,7 @@ export class OneDriveSyncService {
             let itemsSinceLastFlush = 0;
             const flushIfNeeded = async (force = false) => {
                 itemsSinceLastFlush++;
-                if (!firstSync || Platform.isAndroidApp || force ||
+                if (!firstSync || prepared?.firstMergePlan || Platform.isAndroidApp || force ||
                     itemsSinceLastFlush >= 20 || Date.now() - lastFlushTime >= 3000) {
                     await this.persistFinalState(operation, next);
                     itemsSinceLastFlush = 0;
@@ -3554,9 +3532,10 @@ export class OneDriveSyncService {
                     while (attempts < 2) {
                         attempts++;
                         try {
-                            if (prepared?.androidMerge) {
-                                const plan = prepared.androidMerge.get(path);
+                            if (prepared?.firstMergePlan) {
+                                const plan = prepared.firstMergePlan.get(path);
                                 if (!plan) break;
+                                await this.checkFirstMergePath(path, !!localItem);
                                 const localBytes = localItem ? await this.app.vault.adapter.readBinary(path) : null;
                                 if (Boolean(localBytes) !== Boolean(plan.localHash) ||
                                     (localBytes && await this.sha256Bytes(localBytes) !== plan.localHash)) {
@@ -3566,14 +3545,25 @@ export class OneDriveSyncService {
                                 let id = remoteItem?.id, etag = remoteItem?.etag;
                                 let localHash = plan.localHash;
                                 if (plan.action === "upload" && localBytes) {
-                                    if (remoteItem && (!plan.remoteHash ||
-                                        await this.sha256Bytes(await this.remoteBytes(remoteItem)) !== plan.remoteHash)) {
-                                        throw new Error(localize("云端文件在同步时变化，请重新同步。"));
+                                    if (remoteItem) {
+                                        const before = await this.remoteBytes(remoteItem);
+                                        if (!plan.remoteHash || await this.sha256Bytes(before) !== plan.remoteHash) {
+                                            throw new Error(localize("云端文件在同步时变化，请重新同步。"));
+                                        }
+                                        await this.writeVerifiedRecovery(operation, path, before, "external");
+                                        await this.assertFresh(operation, path, localItem, remoteItem);
+                                        if (!sameBytes(localBytes, await this.app.vault.adapter.readBinary(path))) {
+                                            throw new Error(localize("本机文件在同步时变化，请重新同步。"));
+                                        }
                                     }
                                     const uploaded = await this.uploadStaged(operation, path, localBytes, false, remoteItem || null);
                                     id = uploaded.id;
                                     etag = uploaded.eTag || uploaded.etag;
                                 } else if (plan.action === "download" && remoteItem) {
+                                    if (localBytes) {
+                                        await this.writeVerifiedRecovery(operation, path, localBytes, "vault");
+                                        await this.assertFresh(operation, path, localItem, remoteItem);
+                                    }
                                     localHash = await this.download(operation, remoteItem, path, localItem, false,
                                         plan.localHash, plan.remoteHash);
                                 }
@@ -4891,25 +4881,50 @@ export class OneDriveSyncService {
         }
     }
 
-    private canStartAndroidFirstMerge(accountId: string): boolean {
+    // A populated Windows vault may contain junctions even when its installation proof is valid.
+    private async checkFirstMergePath(path: string, localFile: boolean): Promise<void> {
+        if (!Platform.isDesktopApp || !Platform.isWin) return;
+        const fs = (require("fs") as typeof import("fs")).promises;
+        const paths = (require("path") as typeof import("path")).win32;
+        const root = paths.normalize((this.app.vault.adapter as { getBasePath(): string } & App["vault"]["adapter"]).getBasePath());
+        const parts = path.split("/");
+        const stop = () => new Error(localize("请先核对文件路径或链接：{0}", path));
+        if (!paths.isAbsolute(root) || parts.some(part => !part || /[\\:*?"<>|\u0000-\u001f]|[. ]$/.test(part) ||
+            /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))) throw stop();
+        let current = root;
+        for (let i = -1; i < parts.length; i++) {
+            if (i >= 0) current = paths.join(current, parts[i]);
+            const file = i === parts.length - 1;
+            const stat = await fs.lstat(current).catch((error: NodeJS.ErrnoException) => {
+                if (error.code === "ENOENT" && i >= 0 && !localFile) return null;
+                throw error;
+            });
+            if (!stat) return;
+            if (stat.isSymbolicLink() || (file ? !localFile || !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory()) ||
+                paths.normalize(await fs.realpath(current)).toLowerCase() !== current.toLowerCase()) throw stop();
+        }
+    }
+
+    private canStartFirstMerge(accountId: string): boolean {
         const settings = this.settings();
         const local = this.store.settings.local;
-        return Boolean(Platform.isAndroidApp && accountId && local.microsoftAccountId === accountId &&
+        return Boolean((Platform.isAndroidApp || (Platform.isDesktopApp && Platform.isWin)) && accountId && local.microsoftAccountId === accountId &&
             this.store.installationProofIsValid() && settings.installationProofId && settings.deviceId &&
             !settings.firstSyncCompleted && !settings.confirmed && !settings.runAllowed && !settings.enabled &&
             !settings.confirmationAccountId && !settings.confirmationVaultId && !settings.cloudVaultId &&
+            !settings.localVaultId && !settings.lastSuccessAt && !("oneDriveScopeIsolation" in local && local.oneDriveScopeIsolation) &&
             !settings.androidFirstMerge && !settings.androidFirstDownload &&
             !settings.firstCommitJournal && !settings.firstFileJournal && !settings.identicalRegistrationJournal &&
             !(settings as any).firstConflictPreservationJournal &&
             !Object.keys(settings.fileStates || {}).length && !Object.keys(settings.pendingUploadOperations || {}).length &&
             !Object.keys(settings.pendingDeletions || {}).length && !Object.keys(settings.pendingConflicts || {}).length &&
-            !local.recoveryEntries?.length);
+            !local.recoveryEntries?.length && this.localFiles().length > 0);
     }
 
-    private androidFirstMergeIsTrusted(accountId: string, cloudVaultId: string): boolean {
+    private firstMergeIsTrusted(accountId: string, cloudVaultId: string): boolean {
         const settings = this.settings();
         const record = settings.androidFirstMerge;
-        return Boolean(Platform.isAndroidApp && accountId && cloudVaultId && !settings.firstSyncCompleted &&
+        return Boolean((Platform.isAndroidApp || (Platform.isDesktopApp && Platform.isWin)) && accountId && cloudVaultId && !settings.firstSyncCompleted &&
             settings.confirmed && record && this.store.settings.local.microsoftAccountId === accountId &&
             settings.confirmationAccountId === accountId && settings.confirmationVaultId === cloudVaultId &&
             settings.vaultId === cloudVaultId && record.accountId === accountId && record.cloudVaultId === cloudVaultId &&
@@ -4937,10 +4952,10 @@ export class OneDriveSyncService {
         }
         const current = vaults.find((vault) => vault.id === settings.vaultId);
         if (settings.androidFirstMerge) {
-            if (!current || !this.androidFirstMergeIsTrusted(accountId, current.id)) {
+            if (!current || !this.firstMergeIsTrusted(accountId, current.id)) {
                 throw new Error(localize("当前知识库已有同步历史或身份已变化，请重新核对。"));
             }
-            this.pendingFirstChoice = { id: current.id, name: current.name, mode: "existing", mergeAndroid: true };
+            this.pendingFirstChoice = { id: current.id, name: current.name, mode: "existing", mergeExisting: true };
             return true;
         }
         if (current && this.incompleteFirstReceiverScope(accountId, current.id)) {
@@ -4973,7 +4988,7 @@ export class OneDriveSyncService {
         const eligibleReceiver = vaults.length > 0 && await this.freshFirstReceiverEligible(accountId);
         const choice = vaults.length === 0 ? "new" : await new Promise<RemoteVault | "new" | null>((resolve) => {
             new VaultSelectionModal(this.app, vaults, resolve, eligibleReceiver,
-                Platform.isDesktopApp && Platform.isWin, !eligibleReceiver && this.canStartAndroidFirstMerge(accountId)).open();
+                Platform.isDesktopApp && Platform.isWin, !eligibleReceiver && this.canStartFirstMerge(accountId)).open();
         });
         if (!choice) return false;
         if (choice === "new") {
@@ -4984,10 +4999,10 @@ export class OneDriveSyncService {
         } else {
             const match = vaults.find((vault) => vault.id === choice.id);
             if (!match) throw new Error("云端知识库选择已过期，需重新检查。");
-            this.pendingFirstChoice = { id: match.id, name: match.name, mode: "existing", mergeAndroid: choice.mergeAndroid };
+            this.pendingFirstChoice = { id: match.id, name: match.name, mode: "existing", mergeExisting: choice.mergeExisting };
             this.identicalRegistrationRequested = choice.registerIdentical === true;
             if (Platform.isAndroidApp) {
-                this.firstConnectionProgress = localize("正在准备「{0}」的同步预览…", androidVaultDisplayName(match, vaults));
+                this.firstConnectionProgress = localize("正在准备「{0}」的同步预览…", cloudVaultDisplayName(match, vaults));
                 this.firstConnectionNotice = new Notice(this.firstConnectionProgress);
                 this.notifyStatusChange();
             }
@@ -6075,13 +6090,14 @@ export class OneDriveSyncService {
         const local = this.localFiles();
         const localVersions: string[] = [];
         for (const item of local) {
-            const data = choice.mergeAndroid
+            if (choice.mergeExisting) await this.checkFirstMergePath(item.path, true);
+            const data = choice.mergeExisting
                 ? await this.app.vault.adapter.readBinary(item.path)
                 : await this.app.vault.readBinary(item.file);
             if (data.byteLength !== item.size) throw new Error("预览期间本机文件版本发生变化");
             localVersions.push(JSON.stringify([item.path, item.size, item.mtime, await this.sha256Bytes(data)]));
         }
-        const folderPaths = choice.mergeAndroid ? new Set<string>() : undefined;
+        const folderPaths = choice.mergeExisting ? new Set<string>() : undefined;
         const remote = await this.remoteFiles(true, true, folderPaths ? { vaultId: choice.id, folderPaths } : undefined);
         for (const item of remote) {
             if (!item.id || !item.path || !item.etag) {
@@ -6108,7 +6124,7 @@ export class OneDriveSyncService {
                     this.maxBytes(), settings.ignorePatterns || [], settings.firstSyncCompleted
                 ])),
                 localVersions: localVersions.sort(),
-                localStructure: choice.mergeAndroid ? this.app.vault.getAllLoadedFiles()
+                localStructure: choice.mergeExisting ? this.app.vault.getAllLoadedFiles()
                     .filter(file => file.path).map(file => JSON.stringify([file.path, file instanceof TFile])).sort() : undefined,
                 remoteFolders: folderPaths ? [...folderPaths].sort() : undefined,
                 remoteVersions: remote.map((item) =>
@@ -7266,6 +7282,7 @@ export class OneDriveSyncService {
             await this.store.save();
             this.assertCurrent(operation);
         }
+        if (this.settings().androidFirstMerge) await this.checkFirstMergePath(stagingPath, false);
         await this.ensureLocalFolder(stagingPath);
         if (Platform.isAndroidApp && await this.app.vault.adapter.exists(stagingPath)) {
             throw new Error("安卓端下载暂存位置已占用");
@@ -7290,7 +7307,8 @@ export class OneDriveSyncService {
                 }
                 this.assertCurrent(operation);
                 try {
-                    if (Platform.isAndroidApp && current.extension.toLowerCase() === "md") {
+                    if (this.settings().androidFirstMerge) await this.checkFirstMergePath(path,true);
+                    if ((Platform.isAndroidApp || this.settings().androidFirstMerge) && current.extension.toLowerCase() === "md") {
                         await replaceAndroidMarkdownIfUnchanged(
                             this.app.vault, current, path, before, data, () => this.assertCurrent(operation), writeOptions,
                         );
@@ -7299,6 +7317,10 @@ export class OneDriveSyncService {
                             this.app.vault, current, path, stagingPath, before, data, () => this.assertCurrent(operation),
                         );
                     } else {
+                        if (this.settings().androidFirstMerge) {
+                            if (!sameBytes(before, await adapter.readBinary(path))) throw new Error("本机文件在同步时变化，请重新同步。");
+                            this.assertCurrent(operation);
+                        }
                         await this.app.vault.modifyBinary(current, data, writeOptions);
                     }
                 } catch {
@@ -7365,6 +7387,7 @@ export class OneDriveSyncService {
         const id = "onedrive_" + Date.now().toString(36) + "_" +
             Math.random().toString(36).slice(2, 10);
         const target = normalizePath(".suite-recovery/onedrive/" + id + ".bin");
+        if (this.settings().androidFirstMerge) await this.checkFirstMergePath(target, false);
         await this.ensureLocalFolder(target);
         if (Platform.isAndroidApp) {
             await this.createAndroidLocalCopy(target, data, () => this.assertCurrent(operation));

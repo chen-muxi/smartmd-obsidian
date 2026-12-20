@@ -12,7 +12,7 @@ type ConflictPreview = {
 
 type CloudItem = {
     source_key: string; kind: Item["kind"]; name: string; parent_source_key?: string;
-    revision: string; state: string; markdown?: string; asset_ids?: string[]; feedback_open?: number;
+    revision: string; state: string; markdown?: string; asset_ids?: string[]; feedback_open?: number; modified_at_ms?:number;
 };
 
 function assetUrl(raw: string) {
@@ -634,7 +634,24 @@ export class KeepSync {
         if (response.resolved !== true) throw new Error("意见状态尚未确认");
     }
 
-    private async pull(s: KeepLibrary) {
+    private async snapshot(s:KeepLibrary) {
+        const items:CloudItem[] = [];
+        const seen = new Set<string>();
+        let token = "";
+        for (;;) {
+            const page = await this.api.call(s,"/snapshot"+(token?"?page_token="+encodeURIComponent(token):""));
+            this.guard(s);
+            if ((page.mode_epoch && page.mode_epoch!==s.epoch) || !Array.isArray(page.items))
+                throw new Error(localize("两端内容已变化，请重新预览"));
+            items.push(...page.items);
+            token = page.next_page_token;
+            if (!token && page.changes_cursor) return {items,changes_cursor:page.changes_cursor};
+            if (!token || seen.has(token)) throw new Error(localize("云端目录信息不完整，请重新预览"));
+            seen.add(token);
+        }
+    }
+
+    private async pull(s: KeepLibrary, firstPage?:{items:CloudItem[]; changes_cursor:string}) {
         for (const key of new Set([...(s.conflicts || []),...(s.deferred || [])])) {
             const current = await this.api.call(s,"/objects/"+id(key));
             if (current.source_key!==key) throw new Error("冲突对象不匹配");
@@ -652,7 +669,10 @@ export class KeepSync {
             const url = snapshot ? "/snapshot" + (pageToken ? "?page_token=" + encodeURIComponent(pageToken) : "")
                 : "/changes?cursor=" + encodeURIComponent(cursor);
             let page;
-            try { page = await this.api.call(s, url); }
+            try {
+                page = snapshot && firstPage ? firstPage : await this.api.call(s, url);
+                firstPage = undefined;
+            }
             catch (e) {
                 if (!snapshot && e instanceof KeepError && e.status === 410) { cursor = ""; pendingCopies.clear(); feedbackKeys.clear(); continue; }
                 throw e;
@@ -1097,12 +1117,12 @@ export class KeepSync {
         await this.store.save();
     }
 
-    async run(confirm?: (summary: string) => Promise<boolean>, publish?: Scope & {access?:AccessKind}) {
+    async run(confirm?: (summary: string) => Promise<boolean>, publish?: Scope & {access?:AccessKind}, approved?:string) {
         if (this.connecting) throw new Error(localize("正在连接 SmartKeep"));
         if (this.retired) throw new Error(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
         const original = this.state;
         try {
-            return await this.runPass(confirm,publish);
+            return await this.runPass(confirm,publish,approved);
         } catch (error) {
             // A previous note in the batch may have released the last reference to this image.
             // Refresh events and rebuild the manifest once, without replaying any share action.
@@ -1113,13 +1133,40 @@ export class KeepSync {
         }
     }
 
+    async setupPreview(site:KeepLibrary["site"], rows:unknown[]) {
+        const empty:KeepLibrary = {site, mode:"B", library:"", device:"", epoch:"", cursor:"", paused:true,
+            bindings:[], releases:[], pendingKeys:{}, moves:{}, deleted:[]};
+        const scan = await inventory(this.app,empty,[vaultScope],this.held);
+        return this.firstSyncPreview(scan.items,scan.skipped,rows as CloudItem[]);
+    }
+
     private async firstSyncPreview(local:Item[], skipped:string[], remote:CloudItem[]) {
+        const matches:{item:Item; binding:Binding; markdown:string; winner:"local"|"cloud"|"same"}[] = [];
+        const localWins:string[]=[], cloudWins:string[]=[], folders:string[]=[], pictures:string[]=[];
+        const invalid = ()=>new Error(localize("云端目录信息不完整，请重新预览"));
+        if (new Set(remote.map(r=>id(r.source_key))).size!==remote.length) throw invalid();
         const active = new Map(remote.filter(r=>r.state==="active").map(r=>[r.source_key,r]));
         const uploads = new Set(local.map(item=>item.path));
         const byPath = new Map(local.map(item=>[item.path,item]));
         const downloads:string[] = [], same:string[] = [], conflicts:string[] = [];
+        // Keep the preview digest bounded by the number of entries. Serializing the
+        // combined Markdown twice can exceed a mobile WebView's memory limit.
+        const stamps:string[] = [];
+        const hashes = new Map<string,string>();
+        for (const row of remote) {
+            if (row.state==="active" && row.kind==="note") {
+                if (typeof row.markdown!=="string") throw invalid();
+                hashes.set(row.source_key,await sha256Text(row.markdown));
+            }
+            stamps.push(JSON.stringify([row.source_key,row.kind,row.name,row.parent_source_key,row.state,
+                row.revision,row.modified_at_ms,hashes.get(row.source_key),row.asset_ids]));
+        }
         const seen = new Set<string>();
+        const canonical = (path:string)=>path.normalize("NFC").toLowerCase();
+        const occupied = new Map(this.app.vault.getAllLoadedFiles().map(file=>[canonical(file.path),file.path]));
         for (const row of active.values()) {
+            if (!row.revision || !["note","folder","attachment"].includes(row.kind) ||
+                !row.name || row.name.includes("/") || !allowedPath(row.name)) throw invalid();
             const parts = [row.name+(row.kind==="note" ? ".md" : "")];
             let parent = row.parent_source_key;
             const ancestors = new Set<string>();
@@ -1132,23 +1179,95 @@ export class KeepSync {
                 parent = folder.parent_source_key;
             }
             const path = parts.join("/");
-            if (!allowedPath(path) || seen.has(path)) throw new Error(localize("请核对云端路径：")+path);
-            seen.add(path);
+            const normalized = canonical(path);
+            if (!allowedPath(path) || seen.has(normalized) || (occupied.has(normalized) && occupied.get(normalized)!==path))
+                throw new Error(localize("请核对云端路径：")+path);
+            seen.add(normalized);
             const item = byPath.get(path);
             uploads.delete(path);
-            if (item?.kind==="note" && row.kind==="note" && typeof row.markdown==="string" &&
-                await sha256Text(row.markdown)===item.hash) same.push(path);
-            else if (item || this.app.vault.getAbstractFileByPath(path)) conflicts.push(path);
-            else downloads.push(path);
+            const file = this.app.vault.getAbstractFileByPath(path);
+            if (!item && !file) { downloads.push(path); continue; }
+            if (!item || item.kind!==row.kind || this.held(path)) { conflicts.push(path); continue; }
+            let winner:"local"|"cloud"|"same"="same";
+            const markdown = row.markdown || "";
+            let hash = "";
+            if (row.kind==="folder" && file instanceof TFolder) folders.push(path);
+            else if (row.kind==="attachment" && pictureMime(path) && file instanceof TFile && row.asset_ids?.length===1) {
+                pictures.push(path);
+                matches.push({item,markdown,winner,binding:{...item,key:row.source_key,revision:row.revision,asset:id(row.asset_ids[0])}});
+                continue;
+            }
+            else if (row.kind==="note" && file instanceof TFile && typeof row.markdown==="string") {
+                hash = hashes.get(row.source_key)!;
+                if (hash===item.hash) same.push(path);
+                else if (typeof row.modified_at_ms==="number" && Number.isSafeInteger(row.modified_at_ms) &&
+                    row.modified_at_ms>0 && file.stat.mtime>0) {
+                    winner = file.stat.mtime>row.modified_at_ms ? "local" : "cloud";
+                    (winner==="local" ? localWins : cloudWins).push(path);
+                } else { conflicts.push(path); continue; }
+            } else { conflicts.push(path); continue; }
+            matches.push({item,markdown,winner,binding:{kind:row.kind,key:row.source_key,path,
+                revision:row.revision,hash,bytes:new TextEncoder().encode(markdown).byteLength}});
         }
+        const fingerprint = await sha256Text(JSON.stringify([
+            local.map(i=>JSON.stringify([i.path,i.kind,i.localHash||i.hash])).sort(),[...skipped].sort(),
+            stamps.sort(),localWins.sort(),cloudWins.sort()
+        ]));
         const list = (label:string, paths:string[])=>[label+" "+paths.length+localize(" 项"),...paths.map(p=>"  "+p)].join("\n");
-        return { overlap: same.length+conflicts.length, summary: [
+        return { matches, fingerprint, blocked:conflicts.length>0, summary: [
+            localize("首次同步不会删除文件。同名笔记保留较新版本，时间相同以 SmartKeep 为准。覆盖前会把旧版保存到本机恢复区。"),
+            list(localize("用本地版本更新 SmartKeep"),localWins),list(localize("用 SmartKeep 版本更新本地"),cloudWins),
+            list(localize("合并同名文件夹"),folders),
+            ...(pictures.length ? [list(localize("同名图片，连接后校验。相同则跳过，不同则暂停并保留两端图片"),pictures)] : []),
             list(localize("本地新增，将上传"),[...uploads]),list(localize("云端新增，将下载"),downloads),
             list(localize("同路径同正文"),same),list(localize("同名冲突或待核对"),conflicts),list(localize("本地跳过"),skipped)
         ].join("\n") };
     }
 
-    private async runPass(confirm?: (summary: string) => Promise<boolean>, publish?: Scope & {access?:AccessKind}) {
+    private async adoptFirstMatches(s:KeepLibrary, plan:Awaited<ReturnType<KeepSync["firstSyncPreview"]>>, generation:number) {
+        const check = ()=>{
+            this.guard(s);
+            if (!s.paused || generation!==this.generation || !this.firstSync)
+                throw new Error(localize("本地内容已变化，请重新预览"));
+        };
+        check();
+        // The setup grant deliberately cannot access image bytes. Check metadata
+        // with the confirmed library credential before touching any notes.
+        for (const {item,binding} of plan.matches) {
+            if (item.kind!=="attachment") continue;
+            const ticket = await this.api.call(s,"/assets/"+id(binding.asset!)+"/original");
+            check();
+            if ((ticket.sha256!==item.localHash && ticket.sha256!==item.hash) ||
+                !Number.isSafeInteger(ticket.size_bytes) || ticket.size_bytes<=0)
+                throw new Error(localize("同名图片内容不同，已暂停。请保留两份并核对：")+item.path);
+            binding.hash=ticket.sha256;
+            binding.bytes=ticket.size_bytes;
+        }
+        for (const {item,binding,markdown,winner} of plan.matches) {
+            const file = this.app.vault.getAbstractFileByPath(item.path);
+            if (item.kind==="folder") {
+                if (!(file instanceof TFolder)) throw new Error(localize("本地内容已变化，请重新预览"));
+                continue;
+            }
+            if (!(file instanceof TFile) || this.held(item.path)) throw new Error(localize("本地内容已变化，请重新预览"));
+            const original = await this.app.vault.readBinary(file);
+            if (await sha256Bytes(original)!==(item.localHash || item.hash)) throw new Error(localize("本地内容已变化，请重新预览"));
+            check();
+            if (winner==="local") await this.preserve(s,binding,new TextEncoder().encode(markdown).buffer,"SmartKeep");
+            if (winner==="cloud") {
+                await this.preserve(s,binding,original,"本地");
+                check();
+                this.applying.add(item.path);
+                try {
+                    await applyRemote(this.app,{...s,bindings:[{...binding,hash:item.hash}]},binding,new TextEncoder().encode(markdown).buffer,check,this.protect);
+                } finally { this.applying.delete(item.path); }
+            }
+        }
+        check();
+        for (const {binding} of plan.matches) this.bind(s,binding);
+    }
+
+    private async runPass(confirm?: (summary: string) => Promise<boolean>, publish?: Scope & {access?:AccessKind}, approved?:string) {
         const s = this.state;
         if (!s || this.busy || (s.paused && !confirm)) return;
         if (s.transition) throw new Error(localize("请先核对切换结果"));
@@ -1190,42 +1309,48 @@ export class KeepSync {
 
             }
             const lib = await this.checkLibrary(s);
+            if (lib.content_sync_state === "paused") throw new Error(localize("云端已暂停同步"));
+            let firstPage:Awaited<ReturnType<KeepSync["snapshot"]>>|undefined;
             if (s.paused && confirm) {
                 const previewGeneration = this.generation;
+                let plan:Awaited<ReturnType<KeepSync["firstSyncPreview"]>>|undefined;
                 const initial = await inventory(this.app, s, s.mode === "B" ? [vaultScope] : [], this.held);
                 let summary = localize("当前库 ") + this.app.vault.getName() + " · smartkeep." + s.site;
                 if (s.mode === "B") {
                     this.scan = {state:s, ...initial};
                     const bytes = initial.items.reduce((total, item) => total + item.bytes, 0);
                     const first = this.firstSync;
-                    const remote:CloudItem[] = [];
-                    let token = "";
-                    do {
-                        const snapshot = await this.api.call(s, "/snapshot" + (token ? "?page_token=" + encodeURIComponent(token) : ""));
-                        remote.push(...snapshot.items);
-                        token = snapshot.next_page_token;
-                    } while (token);
+                    const snapshot = await this.snapshot(s);
+                    const remote = snapshot.items;
+                    if (first) firstPage = snapshot;
                     summary += localize("。本地 ") + initial.items.length + localize(" 项，共 ") + bytes + localize(" 字节，云端 ") +
                         remote.length + localize(" 项，跳过 ") + initial.skipped.length + localize(" 项。启用双向同步后，本地和云端同步编辑和删除，已分享目录内新增笔记自动公开。");
                     summary += "\n" + localize("原图留在本机，其他设备只收到压缩图片。视频、音频、文档附件等不上传。");
                     if (first) {
-                        const preview = await this.firstSyncPreview(initial.items,initial.skipped,remote);
+                        const preview = plan = await this.firstSyncPreview(initial.items,initial.skipped,remote);
                         summary += "\n\n"+preview.summary;
-                        if (preview.overlap) {
-                            await confirm(localize("检测到未绑定的同名文件或目录，本次不会启用同步。请先移开重名项，或用空库连接。\n")+preview.summary);
+                        if (preview.blocked) {
+                            await confirm(localize("存在无法自动合并的项目。请先核对清单，暂未同步。\n")+preview.summary);
                             return;
                         }
                     }
                 } else summary += localize("。启用纯发布，仅自动更新已选范围。");
-                if (!await confirm(summary)) return;
+                if (approved) {
+                    if (!plan || plan.fingerprint!==approved) throw new Error(localize("两端内容已变化，请重新预览"));
+                } else if (!await confirm(summary)) return;
+                if (plan) {
+                    if (!approved) firstPage = await this.snapshot(s);
+                    const current = await this.setupPreview(s.site,firstPage!.items);
+                    if (current.fingerprint!==plan.fingerprint) throw new Error(localize("两端内容已变化，请重新预览"));
+                    await this.adoptFirstMatches(s,plan,previewGeneration);
+                }
                 this.guard(s);
                 if (s.mode==="B" && previewGeneration!==this.generation) throw new Error(localize("本地内容已变化，请重新预览"));
                 s.paused = false;
                 await this.store.save();
             }
-            if (lib.content_sync_state === "paused") throw new Error(localize("云端已暂停同步"));
             this.reportPhase(localize("接收云端更新"));
-            await this.pull(s);
+            await this.pull(s,firstPage);
             await this.refreshRanges(s);
             if (s.mode==="A") await this.removeMovedMembers(s);
             if (publish && s.releases.some(r=>r.kind===publish.kind && r.path===publish.path))
@@ -1348,7 +1473,7 @@ export class KeepSync {
                 if (draft) staged.push(draft);
             }
             this.reportPhase(localize("核对同步结果"));
-            for (const key of [...s.deleted]) {
+            for (const key of firstPage ? [] : [...s.deleted]) {
                 const old = s.bindings.find(b => b.key === key);
                 if (!old || old.removed || s.mode !== "B" || old.kind!=="note" || heldPaths(s)(old.path)) continue;
                 if (this.app.vault.getAbstractFileByPath(old.path)) throw new Error(localize("删除位置已重新出现文件：") + old.path);
@@ -1418,7 +1543,7 @@ export class KeepSync {
         } catch (e) {
             this.failed = true;
             this.status = e instanceof KeepError && e.status === 401
-                ? localize("授权已失效。请在设备连接中重新授权，选择原站点和知识库。")
+                ? localize("授权已失效。请在知识库连接中重新授权，选择原站点和知识库。")
                 : e instanceof KeepError && e.status === 507
                 ? localize("空间不足，请清理云端空间后重试。本地文件仍保留。")
                 : e instanceof Error && /net::ERR_|Failed to fetch|NetworkError|ENOTFOUND|ECONNRESET|ETIMEDOUT/i.test(e.message)

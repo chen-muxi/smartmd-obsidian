@@ -8,6 +8,12 @@ const callback = "obsidian://smartmd-library";
 const secret = "note-sync-device";
 const client = "smartmd";
 type Site = KeepLibrary["site"];
+export type LibraryOption = {library_id:string; name:string; mode:"sync"; mode_epoch:string};
+export interface SetupUI {
+    vaultName: string;
+    choose(options:LibraryOption[]): Promise<LibraryOption|"new"|null>;
+    approve(name:string, items:unknown[], site:Site): Promise<boolean>;
+}
 type Token = {
     access_token: string; refresh_token: string; expires_in: number; expires: number;
     library_id: string; device_id: string; mode: "sync" | "publish_only"; mode_epoch: string; site: Site;
@@ -86,6 +92,8 @@ export class KeepApi {
     }
 
     async authorize(site: Site, expired?:()=>void) {
+        const capabilities = await json(base(site)+"/setup/capabilities","GET");
+        if (capabilities.setup_version !== 1) throw new Error(localize("当前站点暂不支持预览连接"));
         if (this.store.switchingKeep) throw new Error(localize("正在连接 SmartKeep"));
         const verifier = encode(crypto.getRandomValues(new Uint8Array(48)));
         const state = encode(crypto.getRandomValues(new Uint8Array(32)));
@@ -98,7 +106,7 @@ export class KeepApi {
             expired?.();
         },600000);
         const params = new URLSearchParams({
-            client_id: client, redirect_uri: callback, state, code_challenge_method: "S256",
+            flow:"setup", client_id: client, redirect_uri: callback, state, code_challenge_method: "S256",
             code_challenge: encode(new Uint8Array(digest))
         });
         const url = base(site) + "/authorize?" + params;
@@ -110,6 +118,10 @@ export class KeepApi {
     private async token(site: Site, body: object): Promise<Token> {
         const data = await json(base(site) + "/token", "POST", { client_id: client, ...body },
             { "Idempotency-Key": newId("token") });
+        return this.deviceToken(site,data);
+    }
+
+    private deviceToken(site:Site,data:any): Token {
         id(data.library_id);
         id(data.device_id);
         id(data.mode_epoch);
@@ -118,7 +130,52 @@ export class KeepApi {
         return { ...data, site, expires: Date.now() + data.expires_in * 1000 };
     }
 
-    async connect(params: Record<string,string>): Promise<KeepLibrary> {
+    private async setup(site:Site, body:object, ui:SetupUI, previous?:KeepLibrary) {
+        const grant = await json(base(site)+"/token","POST",{client_id:client,...body},{"Idempotency-Key":newId("token")});
+        if (grant.site!==site || grant.scope!=="setup" || !grant.access_token || !(grant.expires_in>0))
+            throw new Error(localize("授权已过期，请重新连接"));
+        const headers = {Authorization:"Bearer "+grant.access_token};
+        const url = base(site)+"/setup";
+        let confirmed = false;
+        try {
+            const libraries:LibraryOption[] = (await json(url+"/libraries","GET",undefined,headers)).libraries;
+            if (!Array.isArray(libraries) || libraries.some(o=>o.mode!=="sync" || !id(o.library_id) || !id(o.mode_epoch) ||
+                typeof o.name!=="string" || !o.name.trim()) || new Set(libraries.map(o=>o.library_id)).size!==libraries.length)
+                throw new Error(localize("SmartKeep 返回的标识无效"));
+            const selected = previous ? libraries.find(o=>o.library_id===previous.library) :
+                libraries.length ? await ui.choose(libraries) : "new";
+            if (previous && (!selected || selected==="new" || previous.site!==site || previous.epoch!==selected.mode_epoch))
+                throw new Error(localize("请使用当前知识库和原模式重新授权"));
+            if (!selected) return null;
+            const target = selected==="new" ? {library_name:ui.vaultName} : {library_id:selected.library_id};
+            const items:unknown[] = [], pages = new Set<string>();
+            let page:any;
+            do {
+                const page_token:string|undefined = page?.next_page_token || undefined;
+                if (page_token && pages.has(page_token)) throw new Error(localize("云端目录信息不完整，请重新预览"));
+                if (page_token) pages.add(page_token);
+                page = await json(url+"/preview","POST",{...target,page_token},headers);
+                if (!Array.isArray(page.items) || (selected==="new" ? page.items.length : page.mode_epoch!==selected.mode_epoch))
+                    throw new Error(localize("云端目录信息不完整，请重新预览"));
+                items.push(...page.items);
+            } while (page.next_page_token);
+            if (!page.preview_token) throw new Error(localize("云端目录信息不完整，请重新预览"));
+            if (!await ui.approve(selected==="new"?ui.vaultName:selected.name,items,site)) return null;
+            if (this.store.settings.local.keep!==previous || (!previous && site!==this.preferredSite()))
+                throw new Error(localize("授权已过期，请重新连接"));
+            const data = await json(url+"/confirm","POST",{...target,preview_token:page.preview_token},
+                {...headers,"Idempotency-Key":newId("setup")});
+            confirmed = true;
+            const token = this.deviceToken(site,data);
+            if (selected!=="new" && (token.library_id!==selected.library_id || token.mode_epoch!==selected.mode_epoch))
+                throw new Error(localize("请使用当前知识库和原模式重新授权"));
+            return token;
+        } finally {
+            if (!confirmed) await json(url,"DELETE",undefined,headers).catch(()=>{});
+        }
+    }
+
+    async connect(params: Record<string,string>, ui:SetupUI): Promise<KeepLibrary|null> {
         const pending = this.pending;
         if (pending && pending.state === params.state && params.error) {
             this.cancelAuthorization();
@@ -128,14 +185,16 @@ export class KeepApi {
             (!this.store.settings.local.keep && pending.site !== this.preferredSite()))
             throw new Error(localize("授权已过期，请重新连接"));
         this.cancelAuthorization();
-        const token = await this.token(pending.site, {
+        const previous = this.store.settings.local.keep;
+        if (previous && (previous.transition || previous.mode!=="B" || previous.site!==pending.site))
+            throw new Error(localize("请使用当前知识库和原模式重新授权"));
+        const token = await this.setup(pending.site, {
             grant_type: "authorization_code", code: params.code,
             redirect_uri: callback, code_verifier: pending.verifier
-        });
+        },ui,previous);
+        if (!token) return null;
         const mode = "B";
-        const previous = this.store.settings.local.keep;
         if (!previous && pending.site !== this.preferredSite()) throw new Error(localize("授权已过期，请重新连接"));
-        if (previous?.transition) throw new Error(localize("此旧连接已停止同步，原有数据和链接保留。若有未完成的操作，请联系支持人员核对。"));
         if (previous && (previous.site !== token.site || previous.library !== token.library_id ||
             previous.mode !== mode)) throw new Error(localize("请使用当前知识库和原模式重新授权"));
         if (previous && previous.epoch !== token.mode_epoch) {
