@@ -174,7 +174,7 @@ export class SmartMDRuntime {
 
     private async prepareDeviceIdentity(): Promise<void> {
         if (typeof window === "undefined") return;
-        const settings = (this.store as any).settings.local.oneDrive;
+        const settings = this.store.settings.local.oneDrive;
         const markerKey = "smartkeep-connect:onedrive-device-id-v2";
         let deviceId = "";
         try {
@@ -211,7 +211,7 @@ export class SmartMDRuntime {
                 window.localStorage.removeItem(`smartkeep-connect:onedrive-delta:${settings.vaultId}`);
             } catch { /* Keep the connection paused even when the old cache is inaccessible. */ }
         }
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     async load(): Promise<void> {
@@ -225,7 +225,7 @@ export class SmartMDRuntime {
 
         const Store: any = SmartMDStore;
         this.store = Store.length >= 2 ? new Store(this.app, this.plugin) : new Store(this.plugin);
-        await (this.store as any).load();
+        await this.store.load();
         setInterfaceLanguage(this.store.settings.local.interfaceLanguage);
         const adapter = this.app.vault.adapter as import("obsidian").DataAdapter & { getBasePath?: () => string };
         let location = Platform.isAndroidApp ? getAndroidVaultRoot(adapter) : adapter.getBasePath?.();
@@ -680,7 +680,7 @@ export class SmartMDRuntime {
         if (this.supportsOneDrive) await this.oneDrive.isolateUnconfirmed();
         await this.publish.pauseLegacySpaces();
         if (this.external) await this.external.markLegacyBindingsPaused();
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     async messageNoteIdentity(path: string): Promise<string | undefined> {
@@ -2073,6 +2073,7 @@ export class SmartMDSettingsTab extends PluginSettingTab {
                         if (value === "manual") {
                             await this.runtime.oneDrive.selectManualSyncMode();
                         } else {
+                            if (value !== "smart" && value !== "custom") return;
                             settings.autoMode = value;
                             settings.enabled = true;
                             if (value === "smart") {

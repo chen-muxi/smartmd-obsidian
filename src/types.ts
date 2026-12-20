@@ -154,7 +154,41 @@ export interface SyncFileState {
     localHash?: string;
 }
 
+interface SharedUploadReceipt {
+    operationId?: string; runOperationId: string; accountId:string; vaultId:string;
+    localVaultId:string; deviceId:string; schema:string; scope:string; fieldsHash:string;
+    bodyHash:string; path:string; phase:string; createdAt:number; stagingPath:string;
+    finalId:string; finalEtag:string; stagingRetained?:boolean; verifiedAt?:number;
+}
+
+interface IdenticalRegistration {
+    operationId:string; phase:string; createdAt:number; verifiedAt?:number;
+    snapshot: {
+        cloudVaultId:string; accountId:string; deviceId:string; proofId:string; localVaultId:string;
+        physicalRoot:string; rootPhysicalIdentity:string; registryHash:string; rulesHash:string;
+        files: Array<{path:string; localHash:string; remoteId:string; remoteEtag:string;
+            localMtime:number;localSize:number;remoteHash:string;physicalIdentity:string}>;
+    };
+    fileStates: Record<string,SyncFileState>; before:Partial<OneDriveSyncSettings>;
+}
+
 export interface OneDriveSyncSettings {
+    sharedSettingsApproved?: boolean;
+    sharedUploadApproved?: boolean;
+    sharedApprovalAccount?:string;
+    sharedApprovalVault?:string;
+    sharedApprovalDevice?:string;
+    sharedApprovalId?:string;
+    sharedApprovalScope?:string;
+    sharedApprovalSchema?:string;
+    pendingSharedUploadOperation?: SharedUploadReceipt | null;
+    lastSharedUploadOperation?: SharedUploadReceipt;
+    identicalRegistrationJournal?: IdenticalRegistration | null;
+    lastIdenticalRegistration?: IdenticalRegistration;
+    emptyAppFolderBootstrap?: {
+        opId:string; accountId:string; localVaultId:string; deviceId:string;
+        rootId:string; stage:string; updatedAt:number;
+    };
     vaultId: string;
     vaultName: string;
     deletionRoot?: { accountId: string; vaultId: string; deviceId: string; id: string };
@@ -241,6 +275,7 @@ export interface OneDriveSyncSettings {
     failedDiagnostics?: SyncFailureDiagnostic[];
     /** Local-only; do not include in shared OneDrive state. */
     firstCommitJournal?: {
+        priorBindingArchive?: unknown;
 
         ticketId: string;
         digest: string;
@@ -357,6 +392,11 @@ export interface LocalSmartMDState {
     smartkeepAccountId: string;
     microsoftAccountName: string;
     microsoftAccountId: string;
+    pendingPublishCreates?: Record<string, {
+        publishRegion?: PublishRegion; account:string; requestId:string; syncId:string;
+        title:string; access:string; scope:PublishScope; confirmationVault:string; createdAt:number; status?:string;
+    }>;
+    oneDriveScopeIsolation?: {prior:OneDriveSyncSettings; accountId?:string};
     oneDrive: OneDriveSyncSettings;
     externalBindings: ExternalFolderBinding[];
     externalRecoveryArchives: any[];

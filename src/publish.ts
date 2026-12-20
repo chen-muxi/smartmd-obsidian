@@ -493,7 +493,7 @@ export class PublishService {
     private feedbackWrites: Promise<void> = Promise.resolve();
 
     constructor(private app: App, private store: SmartMDStore, private auth: SmartKeepAuth) {
-        const saved = (this.store as any).settings?.local?.pendingAiApprovalPaths;
+        const saved = this.store.settings?.local?.pendingAiApprovalPaths;
         if (Array.isArray(saved)) {
             for (const p of saved) {
                 if (typeof p === "string" && p) this.pendingAiApprovalPaths.set(normalize(p), null);
@@ -512,7 +512,7 @@ export class PublishService {
     }
 
     private applyFeedbackSummary(account: string, rows: any[], spaceId?: string): void {
-        if (account !== String((this.store as any).settings.local.smartkeepAccountId || "") || !this.auth.isSignedIn()) return;
+        if (account !== String(this.store.settings.local.smartkeepAccountId || "") || !this.auth.isSignedIn()) return;
         if (spaceId) this.feedbackEpoch++; // Invalidate any poll started before the mutation response.
         if (!spaceId || this.feedbackAccount !== account) this.feedbackSummary.clear();
         if (spaceId) for (const key of this.feedbackSummary.keys()) if (key.startsWith(`${spaceId}:`)) this.feedbackSummary.delete(key);
@@ -523,7 +523,7 @@ export class PublishService {
 
     async refreshFeedbackSummary(): Promise<void> {
         if (this.disposed || this.signingOut) return;
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         if (!account || !this.auth.isSignedIn()) { this.clearFeedbackSummary(); return; }
         if (this.feedbackAccount && this.feedbackAccount !== account) this.clearFeedbackSummary();
         if (this.feedbackJob) return await this.feedbackJob;
@@ -539,7 +539,7 @@ export class PublishService {
     }
 
     feedbackForPath(path: string): { spaceId: string; documentId: string; total: number; open: number } | null {
-        if (!this.auth.isSignedIn() || this.feedbackAccount !== String((this.store as any).settings.local.smartkeepAccountId || "")) return null;
+        if (!this.auth.isSignedIn() || this.feedbackAccount !== String(this.store.settings.local.smartkeepAccountId || "")) return null;
         const target = this.publishedLink(path);
         if (!target?.documentPublished) return null;
         const doc = this.spaces().find(space => space.id === target.spaceId)?.documents.find(item => normalize(item.localPath) === normalize(path));
@@ -555,10 +555,10 @@ export class PublishService {
     }
 
     private async persistAiPending(): Promise<void> {
-        const local = (this.store as any).settings?.local;
+        const local = this.store.settings?.local;
         if (local) {
             local.pendingAiApprovalPaths = this.getAiPendingPaths();
-            await (this.store as any).save?.();
+            await this.store.save?.();
         }
     }
 
@@ -593,7 +593,7 @@ export class PublishService {
             return !this.pendingAiApprovalPaths.has(norm);
         } catch {
             if (!this.pendingAiApprovalPaths.has(norm)) this.pendingAiApprovalPaths.set(norm, revision);
-            const local = (this.store as any).settings?.local;
+            const local = this.store.settings?.local;
             if (local) local.pendingAiApprovalPaths = this.getAiPendingPaths();
             return false;
         }
@@ -632,7 +632,7 @@ export class PublishService {
     }
 
     private publishTombstones(): Record<string, number> {
-        const shared = (this.store as any).settings.shared;
+        const shared = this.store.settings.shared;
         shared.publishTombstones = shared.publishTombstones || {};
         return shared.publishTombstones;
     }
@@ -647,7 +647,7 @@ export class PublishService {
     }
 
     subscribeStatus(listener: () => void): () => void {
-        return (this.store as any).subscribe?.(listener) || (() => {});
+        return this.store.subscribe?.(listener) || (() => {});
     }
 
     private publishIdentities(space: any): string[] {
@@ -725,7 +725,7 @@ export class PublishService {
     }
 
     private hasRunPermission(space: PublishedSpace, checkRoot = true): boolean {
-        const local = (this.store as any).settings.local;
+        const local = this.store.settings.local;
         if (this.libraryOwnsVault() || !this.auth.isSignedIn()) return false;
         return (space.publishRegion ?? "cn") === this.auth.activeRegion()
             && this.authority.canRun(space as PublishedSpace & RunState)
@@ -736,13 +736,13 @@ export class PublishService {
     }
 
     accountSpaces(): PublishedSpace[] {
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         if (!this.auth.isSignedIn() || !account || account !== this.accountSpaceAccount) return [];
         return this.spaces().filter((space) => this.accountSpaceIds.has(space.id));
     }
 
     accountSpaceCount(): number | null {
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         return this.auth.isSignedIn() && account && account === this.accountSpaceAccount
             ? this.accountSpaceIds.size : null;
     }
@@ -769,7 +769,7 @@ export class PublishService {
             requestId: id(action),
             expectedVersion: Number(space.cloudVersion || 0),
         };
-        void (this.store as any).save();
+        void this.store.save();
         return true;
     }
 
@@ -779,7 +779,7 @@ export class PublishService {
         space.pendingOperation = undefined;
         space.operationStatus = "success";
         space.statusMessage = "已取消，本次未产生云端变化";
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     canConfirm(space: PublishedSpace): boolean {
@@ -818,7 +818,7 @@ export class PublishService {
         }
         for (const timer of this.updateTimers.values()) window.clearTimeout(timer);
         this.updateTimers.clear();
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     async confirmLegacySpace(spaceId: string): Promise<void> {
@@ -866,11 +866,11 @@ export class PublishService {
         this.authority.confirm(space as PublishedSpace & RunState);
         space.confirmationVault = vault;
         (space as any).confirmationScope = `${space.scope.type}:${space.scope.path}`;
-        (space as any).confirmationAccount = (this.store as any).settings.local.smartkeepAccountId || "";
+        (space as any).confirmationAccount = this.store.settings.local.smartkeepAccountId || "";
         space.operationStatus = "success";
         space.reconciliationStatus = "matched";
         space.statusMessage = "已确认云端状态，持续同步已恢复";
-        await (this.store as any).save();
+        await this.store.save();
         this.checkContinuousSync();
     }
 
@@ -997,10 +997,10 @@ export class PublishService {
     private async reconcileSpaces(): Promise<void> {
         if (this.disposed || this.signingOut || !this.auth.isSignedIn()) return;
         if (this.reconciliationJob) return await this.reconciliationJob;
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         const epoch = this.reconciliationEpoch;
         const isCurrent = () => !this.disposed && !this.signingOut && epoch === this.reconciliationEpoch
-            && account === String((this.store as any).settings.local.smartkeepAccountId || "");
+            && account === String(this.store.settings.local.smartkeepAccountId || "");
         const job = (async () => {
           try {
             await this.reconcilePendingCreates(isCurrent);
@@ -1165,7 +1165,7 @@ export class PublishService {
             }
             this.accountSpaceIds = new Set<string>(remotes.map((remote: any) => String(remote.id)));
             this.accountSpaceAccount = account;
-            await (this.store as any).save();
+            await this.store.save();
           } catch (error: any) {
             if (!isCurrent()) return;
             for (const space of this.spaces()) {
@@ -1173,7 +1173,7 @@ export class PublishService {
                 space.operationStatus = "failed";
                 space.statusMessage = `对账失败，上一正常版本保持不变：${String(error?.message || error)}`;
             }
-            await (this.store as any).save();
+            await this.store.save();
           }
         })();
         this.reconciliationJob = job;
@@ -1219,7 +1219,7 @@ export class PublishService {
     }
 
     publishedLink(path: string): { url: string; documentPublished: boolean; spaceId: string } | null {
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         const target = normalize(path);
         if (!account || !this.auth.isSignedIn()) return null;
         const base = this.auth.serverBase();
@@ -1371,7 +1371,7 @@ export class PublishService {
         const operation = this.authority.start(operationState);
         this.creating = true;
         let remoteId = "";
-        const local = (this.store as any).settings.local;
+        const local = this.store.settings.local;
         local.pendingPublishCreates = local.pendingPublishCreates || {};
         const region = this.auth.activeRegion();
         const existingPending = Object.values(local.pendingPublishCreates).find((item: any) =>
@@ -1398,7 +1398,7 @@ export class PublishService {
         try {
             // Keep the password only in this explicit submission. Read-only recovery
             // never needs it; a later confirmed retry supplies it again.
-            await (this.store as any).save();
+            await this.store.save();
             let response: PublishApiResult = {};
             if (existingPending) {
                 const recovered = await this.api<any>(
@@ -1485,13 +1485,13 @@ export class PublishService {
             this.rememberSpace(space);
             if (this.accountSpaceAccount === String(local.smartkeepAccountId || "")) this.accountSpaceIds.add(space.id);
             delete local.pendingPublishCreates[requestId];
-            await (this.store as any).save();
+            await this.store.save();
             new Notice(localize("发布完成：{0} 篇文档", preview.files.length));
         } catch (error) {
             const status = Number((error as any)?.status || 0);
             if (!remoteId && status >= 400 && status < 500 && status !== 408) {
                 delete local.pendingPublishCreates[requestId];
-                await (this.store as any).save();
+                await this.store.save();
             }
             throw error;
         } finally {
@@ -1511,7 +1511,7 @@ export class PublishService {
     ): Promise<void> {
         const ticket = operation || this.authority.start(
             space as PublishedSpace & RunState,
-            `${space.scope.type}:${space.scope.path}|${String((this.store as any).settings.local.smartkeepAccountId || "")}`,
+            `${space.scope.type}:${space.scope.path}|${String(this.store.settings.local.smartkeepAccountId || "")}`,
         );
         const payload: any[] = [];
         const requirePublish = () => {
@@ -1638,7 +1638,7 @@ export class PublishService {
                 space.documents = space.documents.filter((doc) => !deletedIds.has(doc.id));
                 space.pendingDeletes = space.pendingDeletes.filter((path) => !deletePaths.some((item) => normalize(item) === normalize(path)));
             }
-            await (this.store as any).save();
+            await this.store.save();
         } finally {
             this.authority.finishFinal(ticket);
         }
@@ -1677,12 +1677,12 @@ export class PublishService {
         space.pendingOperation = pending;
         space.operationStatus = "preparing";
         space.statusMessage = "正在准备完整发布版本";
-        await (this.store as any).save();
+        await this.store.save();
         try {
             const files = this.app.vault.getMarkdownFiles().filter((file) => scopeContains(space.scope, file.path) && !this.isAiPending(file.path));
             space.operationStatus = "submitting";
             space.statusMessage = "正在一次性提交正文、目录和关联关系";
-            await (this.store as any).save();
+            await this.store.save();
             await this.uploadFiles(
                 space,
                 files,
@@ -1695,11 +1695,11 @@ export class PublishService {
             space.pendingOperation = undefined;
             space.operationStatus = "reconciling";
             space.statusMessage = "提交完成，正在核对云端结果";
-            await (this.store as any).save();
+            await this.store.save();
             space.operationStatus = "success";
             space.reconciliationStatus = "matched";
             space.statusMessage = "云端已切换为完整新版本";
-            await (this.store as any).save();
+            await this.store.save();
             new Notice(localize("云端已更新为本地最新版"));
         } catch (error: any) {
             await this.handleOperationFailure(space, error);
@@ -1736,7 +1736,7 @@ export class PublishService {
                 expectedVersion: Number(space.cloudVersion || 0),
                 desiredAccess: access,
             };
-            await (this.store as any).save();
+            await this.store.save();
         }
         let password = "";
         if (access === "password") {
@@ -1757,7 +1757,7 @@ export class PublishService {
         space.pendingOperation = pending;
         space.operationStatus = "submitting";
         space.statusMessage = "正在提交新的访问方式";
-        await (this.store as any).save();
+        await this.store.save();
         this.assertActive(ticket);
         this.authority.beginFinal(ticket);
         try {
@@ -1776,7 +1776,7 @@ export class PublishService {
             space.operationStatus = "success";
             space.reconciliationStatus = "matched";
             space.statusMessage = "访问方式已生效，旧访问资格已失效";
-            await (this.store as any).save();
+            await this.store.save();
         } catch (error: any) {
             await this.handleOperationFailure(space, error);
             throw error;
@@ -1792,7 +1792,7 @@ export class PublishService {
         const result = await this.api<any>("POST", `/api/v1/spaces/${spaceId}/bookmark/retry`, { force });
         space.bookmarkStatus = result.bookmarkStatus || "pending";
         space.bookmarkError = result.bookmarkError || "";
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     /** Coalesce vault events; retain changes arriving during an in-flight commit. */
@@ -1813,7 +1813,7 @@ export class PublishService {
             if (this.app.vault.getMarkdownFiles().some(file => scopeContains(space.scope, file.path) && this.isAiPending(file.path))) {
                 space.operationStatus = "pending_approval";
                 space.statusMessage = "文档包含未核准的 AI 改动，自动公网发布已暂停。";
-                void (this.store as any).save();
+                void this.store.save();
                 return;
             }
             // Rebuild deletion intent from the current inventory, including changes while offline.
@@ -1851,7 +1851,7 @@ export class PublishService {
                 space.pendingDocuments.push(file.path);
             }
             space.pendingDeletes = space.pendingDeletes.filter(path => normalize(path) !== normalize(file.path));
-            void (this.store as any).save();
+            void this.store.save();
             this.scheduleContinuousSync(space);
         }
     }
@@ -1930,7 +1930,7 @@ export class PublishService {
             }
             if (!changed && this.app.vault.getMarkdownFiles().some(item => scopeContains(space.scope, item.path) && (normalize(item.path) === newRoot || normalize(item.path).startsWith(`${newRoot}/`)))) changed = true;
             if (!changed) continue;
-            void (this.store as any).save();
+            void this.store.save();
             this.scheduleContinuousSync(space);
         }
         this.feedbackChanged?.();
@@ -1959,7 +1959,7 @@ export class PublishService {
                 if (!space.pendingDeletes.some((path) => normalize(path) === normalize(doc.localPath))) space.pendingDeletes.push(doc.localPath);
             }
             if (!deletedDocuments.length && previouslyPending === space.pendingDocuments.length) continue;
-            void (this.store as any).save();
+            void this.store.save();
             this.scheduleContinuousSync(space);
         }
     }
@@ -1967,10 +1967,10 @@ export class PublishService {
     async openFeedback(spaceId: string, documentId?: string): Promise<void> {
         const space = this.spaces().find((item) => item.id === spaceId);
         if (!space) return;
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         const epoch = this.feedbackEpoch;
         const result = await this.api<any>("GET", `/api/v1/spaces/${spaceId}/feedback${documentId ? `?documentId=${encodeURIComponent(documentId)}` : ""}`);
-        if (epoch !== this.feedbackEpoch || account !== String((this.store as any).settings.local.smartkeepAccountId || "") || !this.auth.isSignedIn()) return;
+        if (epoch !== this.feedbackEpoch || account !== String(this.store.settings.local.smartkeepAccountId || "") || !this.auth.isSignedIn()) return;
         const feedback = (result.feedback || []).filter((item: any) => !documentId || String(item.document_id || item.documentId) === documentId).map((item: any) => ({
             ...item,
             authorName: item.authorName || item.author_name || "匿名访问者",
@@ -1983,7 +1983,7 @@ export class PublishService {
 
     private async mutateFeedback(spaceId: string, action: (beforeSend: () => void) => Promise<any>): Promise<any> {
         const space = this.spaces().find(item => item.id === spaceId);
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         if (!space || !account || !this.canWithdraw(space)) throw new Error("请先确认当前账号拥有此发布空间");
         const ticket = this.authority.start({ confirmed: true, runAllowed: true }, account);
         const previous = this.feedbackWrites;
@@ -1991,7 +1991,7 @@ export class PublishService {
         this.feedbackWrites = new Promise<void>(resolve => { release = resolve; });
         const requireOwner = () => {
             this.authority.require(ticket);
-            if (!this.auth.isSignedIn() || account !== String((this.store as any).settings.local.smartkeepAccountId || "") || !this.canWithdraw(space)) {
+            if (!this.auth.isSignedIn() || account !== String(this.store.settings.local.smartkeepAccountId || "") || !this.canWithdraw(space)) {
                 throw new Error("发布账号已变化，处理意见已停止");
             }
         };
@@ -2004,7 +2004,7 @@ export class PublishService {
             requireOwner();
             if (Array.isArray(result.documentFeedback)) this.applyFeedbackSummary(account, result.documentFeedback, spaceId);
             if (typeof result.feedbackOpen === "number") space.feedbackOpen = result.feedbackOpen;
-            await (this.store as any).save();
+            await this.store.save();
             return result;
         } finally {
             this.authority.finishFinal(ticket);
@@ -2036,12 +2036,12 @@ export class PublishService {
         if (this.isBusy(existing) && !reserved) throw new Error("发布操作正在进行中，请等待本次结果");
         if (existing.operationStatus === "failed" && !retry) throw new Error("上次操作失败，请使用唯一的重试入口");
         const reusable = (retry || reserved) && existing.pendingOperation?.action === "withdraw" ? existing.pendingOperation : null;
-        const account = String((this.store as any).settings.local.smartkeepAccountId || "");
+        const account = String(this.store.settings.local.smartkeepAccountId || "");
         // The cloud-only ticket is fixed before awaits and does not authorize local publishing.
         const ticket = this.authority.start({ confirmed: true, runAllowed: true }, account);
         const requireWithdrawal = () => {
             this.assertActive(ticket);
-            if (account !== String((this.store as any).settings.local.smartkeepAccountId || "") || !this.canWithdraw(existing)) {
+            if (account !== String(this.store.settings.local.smartkeepAccountId || "") || !this.canWithdraw(existing)) {
                 throw new Error("发布账号已变化，撤回已停止，请重新确认");
             }
         };
@@ -2054,7 +2054,7 @@ export class PublishService {
             existing.pendingOperation = pending;
             existing.operationStatus = "submitting";
             existing.statusMessage = "正在请求云端撤回";
-            await (this.store as any).save();
+            await this.store.save();
             requireWithdrawal();
             this.authority.beginFinal(ticket);
             await this.api("DELETE", `/api/v1/spaces/${spaceId}`, {
@@ -2066,7 +2066,7 @@ export class PublishService {
             this.accountSpaceIds.delete(spaceId);
             this.forgetSpace(existing);
             this.feedbackChanged?.();
-            await (this.store as any).save();
+            await this.store.save();
         } catch (error: any) {
             await this.handleOperationFailure(existing, error);
             throw error;
@@ -2138,7 +2138,7 @@ export class PublishService {
     }
 
     private async reconcilePendingCreates(isCurrent: () => boolean): Promise<void> {
-        const local = (this.store as any).settings.local;
+        const local = this.store.settings.local;
         const pending = local.pendingPublishCreates || {};
         const region = this.auth.activeRegion();
         let changed = false;
@@ -2210,7 +2210,7 @@ export class PublishService {
                 changed = true;
             }
         }
-        if (changed) await (this.store as any).save();
+        if (changed) await this.store.save();
     }
 
     async retryOperation(spaceId: string, credentialChecked = false): Promise<void> {
@@ -2239,13 +2239,13 @@ export class PublishService {
             space.operationStatus = "needs_confirmation";
             space.reconciliationStatus = "pending_confirmation";
             space.statusMessage = "云端版本已变化，旧设备操作被拒绝，正在刷新真实状态";
-            await (this.store as any).save();
+            await this.store.save();
             await this.refreshSpaces();
             return;
         }
         space.operationStatus = "failed";
         space.statusMessage = `本次操作失败，上一正常版本保持不变：${String(error?.message || error)}`;
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     private async resolvePendingOperation(space: PublishedSpace, isCurrent: () => boolean): Promise<"none" | "committed" | "not_committed"> {

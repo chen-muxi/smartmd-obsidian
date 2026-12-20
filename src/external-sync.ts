@@ -746,8 +746,8 @@ export class ExternalSyncManagerModal extends Modal {
 }
 
 export class ExternalSyncService {
-    private fs: any;
-    private path: any;
+    private fs!: typeof import("fs");
+    private path!: typeof import("path");
     private running = new Set<string>();
     private addingBinding = false;
     private firstImportTicket?: RunTicket;
@@ -759,16 +759,16 @@ export class ExternalSyncService {
 
     constructor(private app: App, private store: SmartMDStore) {
         if (!Platform.isDesktopApp) return;
-        this.fs = require("fs");
-        this.path = require("path");
+        this.fs = require("fs") as typeof import("fs");
+        this.path = require("path") as typeof import("path");
     }
 
     bindings(): any[] {
-        return (this.store as any).settings.local.externalBindings || [];
+        return this.store.settings.local.externalBindings || [];
     }
 
     recoveryArchives(): any[] {
-        const local = (this.store as any).settings.local;
+        const local = this.store.settings.local;
         local.externalRecoveryArchives = Array.isArray(local.externalRecoveryArchives)
             ? local.externalRecoveryArchives
             : [];
@@ -776,7 +776,7 @@ export class ExternalSyncService {
     }
 
     subscribeStatus(listener: () => void): () => void {
-        return (this.store as any).subscribe?.(listener) || (() => {});
+        return this.store.subscribe?.(listener) || (() => {});
     }
 
     private knownBindings(): any[] {
@@ -940,7 +940,7 @@ export class ExternalSyncService {
                 } else {
                     throw new Error("未知的待确认删除方向");
                 }
-                await (this.store as any).save();
+                await this.store.save();
             }
         } finally {
             this.authority.finishFinal(ticket);
@@ -1016,7 +1016,7 @@ export class ExternalSyncService {
                     vaultMtime: fresh.vault.file.stat?.mtime,
                     vaultSize: fresh.vault.file.stat?.size,
                 };
-                await (this.store as any).save();
+                await this.store.save();
             }
         } finally {
             this.authority.finishFinal(ticket);
@@ -1555,7 +1555,7 @@ export class ExternalSyncService {
                 await this.authority.stop(binding);
                 binding.status = "offline";
                 binding.lastError = "外部文件夹不可访问。已暂停同步，不会将离线解释为删除。";
-                await (this.store as any).save();
+                await this.store.save();
                 return;
             }
             let externalFiles: ScannedFile[];
@@ -1570,7 +1570,7 @@ export class ExternalSyncService {
                 binding.lastError = error instanceof Error
                     ? error.message
                     : "外部同步根目录不可用。已暂停同步，不会将离线解释为删除。";
-                await (this.store as any).save();
+                await this.store.save();
                 return;
             }
             const external = new Map(externalFiles.map((item) => [item.relativePath, item]));
@@ -1786,7 +1786,7 @@ export class ExternalSyncService {
                 ? localize("已保留 {0} 篇外部原稿。", protectedDeletes)
                 : "";
             binding.status = blockedByCapacity ? "recovery_full" : (binding.conflicts || []).length ? "conflict" : "active";
-            await (this.store as any).save();
+            await this.store.save();
         } catch (error: any) {
             if (!this.isCurrent(binding, ticket)) return;
             // Any failed source identity / read / sync pass must revoke the
@@ -1800,13 +1800,13 @@ export class ExternalSyncService {
             binding.lastError = stat?.isDirectory()
                 ? `同步失败，原版本已保留：${String(error.message || error)}`
                 : "外部文件夹不可访问。已暂停同步，不会将离线解释为删除。";
-            await (this.store as any).save();
+            await this.store.save();
             new Notice(localize("{0} 已暂停：{1}", binding.nickname, localizeMessage(binding.lastError)), 8000);
         } finally {
             try {
                 if (this.authority.isFinalizing(ticket) && this.bindings().includes(binding)) {
                     binding.fileStates = { ...(binding.fileStates || {}), ...partial };
-                    await (this.store as any).save();
+                    await this.store.save();
                 }
             } finally {
                 this.running.delete(binding.id);
@@ -1957,7 +1957,7 @@ export class ExternalSyncService {
 
         // 8. 更新已生效指纹并落盘
         binding.appliedFilterHash = currentFilterHash;
-        await (this.store as any).save();
+        await this.store.save();
 
         // 9. 明确的用户反馈提示
         if (prunedCount > 0 && typeof Notice !== "undefined") {
@@ -1970,10 +1970,10 @@ export class ExternalSyncService {
         if (!binding) return;
         const stopped = this.authority.stop(binding);
         binding.status = "stopping";
-        await (this.store as any).save();
+        await this.store.save();
         await stopped;
         binding.status = "paused";
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     async resume(id: string): Promise<void> {
@@ -1990,7 +1990,7 @@ export class ExternalSyncService {
             await this.authority.isolate(binding);
             binding.status = "paused";
             binding.lastError = "绑定未获可信授权或同步范围已改变；保持暂停。请重新核查并明确确认绑定范围，不能复用旧许可。";
-            await (this.store as any).save();
+            await this.store.save();
             return;
         }
         try {
@@ -2010,14 +2010,14 @@ export class ExternalSyncService {
             binding.lastError = error instanceof Error
                 ? error.message
                 : "外部同步根目录不可用。完整重扫前不会恢复。";
-            await (this.store as any).save();
+            await this.store.save();
             return;
         }
         this.authority.confirm(binding);
         binding.confirmationScope = `${binding.externalPath}|${binding.targetPath}`;
         binding.status = "active";
         binding.lastError = "";
-        await (this.store as any).save();
+        await this.store.save();
         await this.syncBinding(binding);
     }
 
@@ -2026,7 +2026,7 @@ export class ExternalSyncService {
         if (!binding) return;
         const stopped = this.authority.stop(binding);
         binding.status = "stopping";
-        await (this.store as any).save();
+        await this.store.save();
         await stopped;
         if ((binding.recoveryItems || []).length) {
             this.recoveryArchives().push({
@@ -2043,7 +2043,7 @@ export class ExternalSyncService {
         }
         const index = this.bindings().findIndex((item) => item.id === id);
         if (index >= 0) this.bindings().splice(index, 1);
-        await (this.store as any).save();
+        await this.store.save();
         new Notice(localize("已解除“{0}”的绑定。其他同步项未受影响，外部原文件夹和知识库副本均已保留", binding.nickname));
     }
 
@@ -2214,7 +2214,7 @@ export class ExternalSyncService {
 
         binding.status = "syncing";
         binding.lastError = "正在完成“保留双方”";
-        await (this.store as any).save();
+        await this.store.save();
         this.authority.beginFinal(ticket);
         let createdVault: TFile | null = null;
         let createdExternal = false;
@@ -2245,7 +2245,7 @@ export class ExternalSyncService {
             };
             binding.status = binding.conflicts.length ? "conflict" : "active";
             binding.lastError = "";
-            await (this.store as any).save();
+            await this.store.save();
 
             await this.removeHiddenMarkdown(stagedForVault);
             await this.removeHiddenMarkdown(stagedForExternal);
@@ -2267,7 +2267,7 @@ export class ExternalSyncService {
             if (this.isCurrent(binding, ticket)) {
                 binding.status = "conflict";
                 binding.lastError = error instanceof Error ? error.message : "保留双方未完成";
-                await (this.store as any).save();
+                await this.store.save();
             }
             throw error;
         }
@@ -2319,7 +2319,7 @@ export class ExternalSyncService {
             await this.cleanupConflictCopies(conflict);
             Object.assign(conflict, replacement);
             binding.status = "conflict";
-            await (this.store as any).save();
+            await this.store.save();
             new Notice(localize("冲突出现后内容再次变化，原选择已失效，请重新确认。"), 8000);
             return;
         }
@@ -2383,7 +2383,7 @@ export class ExternalSyncService {
             binding.status = binding.conflicts.length ? "conflict" : "active";
             binding.lastError = "";
             await this.cleanupConflictCopies(conflict);
-            await (this.store as any).save();
+            await this.store.save();
             return;
         }
         if (choice === "both") {
@@ -2441,7 +2441,7 @@ export class ExternalSyncService {
         binding.fileStates[conflict.relativePath] = { externalHash: resolvedHash, vaultHash: resolvedHash };
         binding.status = binding.conflicts.length ? "conflict" : "active";
         binding.lastError = "";
-        await (this.store as any).save();
+        await this.store.save();
         } finally {
             this.authority.finishFinal(ticket);
         }
@@ -2636,14 +2636,14 @@ export class ExternalSyncService {
         }
         if (!this.bindingAuthorized(binding)) {
             binding.lastError = "绑定没有有效的当前同步授权，已保留恢复档案；请重新确认绑定范围。";
-            await (this.store as any).save();
+            await this.store.save();
             throw new Error(binding.lastError);
         }
         const canonical = await this.canonicalPath(binding.externalPath).catch(() => "");
         const expectedCanonical = binding.canonicalExternalPath || binding.externalPath;
         if (!canonical || this.pathKey(canonical) !== this.pathKey(expectedCanonical)) {
             binding.lastError = "原外部路径当前无法确认，恢复记录已保留待重试。";
-            await (this.store as any).save();
+            await this.store.save();
             throw new Error(binding.lastError);
         }
         const content = await this.readRecoveryContent(binding, item);
@@ -2751,7 +2751,7 @@ export class ExternalSyncService {
         }
         item.exportedAt = Date.now();
         item.exportPath = output;
-        await (this.store as any).save();
+        await this.store.save();
         return output;
     }
 
@@ -2763,7 +2763,7 @@ export class ExternalSyncService {
             throw new Error("恢复或独立导出尚未完成并验证，不能标记已解决");
         }
         item.resolvedAt = Date.now();
-        await (this.store as any).save();
+        await this.store.save();
     }
 
     async protectRemoteDelete(vaultPath: string, readOnly = false): Promise<boolean> {
@@ -2780,7 +2780,7 @@ export class ExternalSyncService {
                 await this.authority.pause(binding);
                 binding.status = "paused";
                 binding.lastError = "筛选规则不安全，已暂停并阻止跨域删除；请重新确认规则。";
-                await (this.store as any).save();
+                await this.store.save();
                 return true;
             }
             if (!FilterMatcher.isFileAccepted(relPath, binding.filterConfig)) continue;
@@ -2790,17 +2790,17 @@ export class ExternalSyncService {
             await this.authority.pause(binding);
             binding.status = "paused";
             binding.lastError = "收到其他设备的删除请求，已暂停并等待恢复副本核验。";
-            await (this.store as any).save();
+            await this.store.save();
             try {
                 await this.createRecovery(binding, relPath,
                     await this.app.vault.cachedRead(file), "vault");
             } catch (error) {
                 binding.lastError = "跨模块删除保护已暂停，但恢复副本保存失败；请核查后重新确认。";
-                try { await (this.store as any).save(); } catch { /* Report the original recovery failure even if the status could not be saved. */ }
+                try { await this.store.save(); } catch { /* Report the original recovery failure even if the status could not be saved. */ }
                 throw error;
             }
             binding.lastError = "收到其他设备的删除请求，已停在恢复区等待确认。";
-            await (this.store as any).save();
+            await this.store.save();
             return true;
         }
         return false;
@@ -2813,7 +2813,7 @@ export class ExternalSyncService {
                 binding.status = "paused";
             }
         }
-        return (this.store as any).save();
+        return this.store.save();
     }
 
     dispose(): void {
@@ -2890,7 +2890,7 @@ export class ExternalSyncService {
         // If the app exits during the OS move, never recycle a copy the user may have restored.
         this.authority.beginFinal(ticket);
         binding.fileStates[relativePath] = { ...baseline, systemRecycleStarted: true };
-        await (this.store as any).save();
+        await this.store.save();
         let recycled = false;
         let pathStillExists = true;
         try {
@@ -2906,7 +2906,7 @@ export class ExternalSyncService {
         } finally {
             if (recycled) delete binding.fileStates[relativePath];
             else if (pathStillExists) binding.fileStates[relativePath] = baseline;
-            await (this.store as any).save();
+            await this.store.save();
         }
     }
 
