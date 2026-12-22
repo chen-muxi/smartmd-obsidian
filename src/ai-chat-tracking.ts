@@ -63,7 +63,8 @@ export function paragraphSelection(note: string, from: number, to: number): (Tex
     }
     if (from < paragraph.from || to <= from) return null;
     for (const match of paragraph.text.matchAll(trackerMarker)) {
-        const markerStart = paragraph.from + match.index!;
+        if (match.index === undefined) continue;
+        const markerStart = paragraph.from + match.index;
         if (paragraph.listLines?.some(line => line.protected && line.from <= markerStart && markerStart < line.to)) continue;
         if (from < markerStart + match[0].length && to > markerStart - Number(match[3])) return null;
     }
@@ -111,14 +112,15 @@ export async function trackedOldIn(note: string): Promise<TrackedOld[]> {
         if (!note.startsWith(token.raw, offset)) break;
         if (token.type === "paragraph") {
             for (const match of token.raw.matchAll(trackerMarker)) {
-                const start = match.index! - Number(match[3]);
+                if (match.index === undefined) continue;
+                const start = match.index - Number(match[3]);
                 if (start < 0) continue;
                 const struck = token.raw.slice(start, match.index);
                 if (!struck.startsWith("~~") || !struck.endsWith("~~")
                     || !hasTrackedMarkAt(token.raw, token as Tokens.Paragraph, start, struck, match[0].trimEnd())
                     || !paragraphAt(note, offset + start, isTrackerComment)
                     || await sha256Text(match[1] + ":" + struck) !== match[4]) continue;
-                const end = match.index! + match[0].length;
+                const end = match.index + match[0].length;
                 found.push({ id: match[1], time: parseInt(match[2], 36), old: struck.slice(2, -2),
                     from: offset + start, to: offset + end, text: token.raw.slice(start, end) });
             }

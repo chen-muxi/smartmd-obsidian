@@ -75,7 +75,6 @@ body .smartmd-settings-content > p {
     margin-inline-start: 0;
     padding-left: 0;
     padding-inline-start: 0;
-    text-indent: 0;
 }
 
 .smartmd-settings-content > .smartmd-settings-section-title {
@@ -197,7 +196,6 @@ body .smartmd-feature-card h3 {
     font-weight: var(--font-semibold, 600);
     line-height: 1.4;
     text-align: left;
-    text-indent: 0;
     white-space: normal;
 }
 
@@ -501,7 +499,6 @@ body .smartmd-external-inline-item .smartmd-settings-subheading {
     padding-left: 0;
     padding-inline-start: 0;
     font-size: var(--font-ui-medium);
-    text-indent: 0;
 }
 
 .smartmd-external-inline-path-row {
@@ -558,7 +555,6 @@ body .smartmd-about-section .smartmd-settings-subheading {
     padding: 0;
     padding-left: 0;
     padding-inline-start: 0;
-    text-indent: 0;
 }
 
 .smartmd-about-section p,

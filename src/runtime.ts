@@ -593,8 +593,7 @@ export class SmartMDRuntime {
                 let badge = row.querySelector<HTMLElement>("."+cls);
                 if (!hint || !title) { badge?.remove(); return; }
                 if (!badge) {
-                    badge = row.ownerDocument.createElement("span");
-                    badge.className = cls;
+                    badge = row.createSpan({ cls });
                     badge.setAttribute("role","img");
                     if (icon) setIcon(badge,icon);
                     title.parentElement?.insertBefore(badge,title);

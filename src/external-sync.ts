@@ -952,12 +952,12 @@ export class ExternalSyncService {
         const binding = this.bindings().find((b: any) => b.id === bindingId);
         if (!binding) return [];
         return Object.entries(binding.fileStates || {})
-            .filter(([path, state]) => !isHiddenNotePath(path) && (state as any)?.pendingExport === true)
+            .filter(([path, state]) => !isHiddenNotePath(path) && state?.pendingExport === true)
             .map(([relativePath, state]) => ({
                 relativePath,
                 vaultPath: normalizePath(binding.targetPath + "/" + relativePath),
                 externalPath: this.path.join(binding.externalPath, ...relativePath.split("/")),
-                hash: String((state as any).vaultHash || ""),
+                hash: String(state.vaultHash || ""),
             }));
     }
 

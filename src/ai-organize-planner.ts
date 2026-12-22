@@ -64,8 +64,9 @@ function rewriteCanvas(text: string, moves: ReadonlyMap<string, string>): { afte
     for (const [index, node] of (original.nodes || []).entries()) {
         if (!node || typeof node !== "object") throw new Error("无法读取 Canvas 节点。");
         const field = node.type === "file" ? "file" : node.type === "group" ? "background" : undefined;
-        if (!field || typeof node[field] !== "string") continue;
-        const path = node[field]!;
+        if (!field) continue;
+        const path = node[field];
+        if (typeof path !== "string") continue;
         delete scan.nodes![index][field];
         const move = bySource.get(key(path));
         if (!move) continue;

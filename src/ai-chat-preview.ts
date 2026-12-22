@@ -20,6 +20,10 @@ const previewField = StateField.define<DecorationSet>({
 
 const previewTags = new Set("p h1 h2 h3 h4 h5 h6 blockquote ul ol li table thead tbody tr th td pre code strong em del br hr".split(" "));
 
+function isPreviewTag(tag: string): tag is keyof HTMLElementTagNameMap {
+    return previewTags.has(tag);
+}
+
 function renderDraft(root: HTMLElement, text: string): void {
     const preview = sanitizeHTMLToDom(marked.parse(text, { gfm: true, async: false }));
     const append = (container: Node, nodes: NodeListOf<ChildNode>) => {
@@ -28,10 +32,9 @@ function renderDraft(root: HTMLElement, text: string): void {
                 container.appendChild(root.ownerDocument.createTextNode(node.textContent ?? ""));
             } else if (node.nodeType === 1) {
                 const tag = (node as HTMLElement).localName;
-                if (previewTags.has(tag)) {
-                    const child = root.ownerDocument.createElement(tag);
+                if (isPreviewTag(tag)) {
+                    const child = container.createEl(tag);
                     append(child, node.childNodes);
-                    container.appendChild(child);
                 } else if (tag !== "script" && tag !== "style") {
                     append(container, node.childNodes);
                 }
@@ -45,7 +48,7 @@ class NewTextWidget extends WidgetType {
     constructor(private content: string) { super(); }
     eq(other: NewTextWidget): boolean { return this.content === other.content; }
     toDOM(view: EditorView): HTMLElement {
-        const block = view.dom.ownerDocument.createElement("div");
+        const block = view.dom.ownerDocument.createDocumentFragment().createDiv();
         block.className = "smartmd-ai-block-new";
         block.setAttribute("aria-label", "AI 修改建议");
         const body = block.createDiv({ cls: "smartmd-ai-block-body" });
