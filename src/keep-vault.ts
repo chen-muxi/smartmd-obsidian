@@ -1,3 +1,4 @@
+import { hasPathControl } from "./filter-matcher";
 import { compressPicture, maxPictureInput, pictureMime } from "./keep-image";
 import { localize } from "./localization";
 import { App, MarkdownView, Platform, TFile, TFolder } from "obsidian";
@@ -50,7 +51,7 @@ function readableLegacyAttachment(path: string): boolean {
 }
 
 export function allowedPath(path: string): boolean {
-    return path.length > 0 && !/[\\:*?"<>|\x00-\x1f]/.test(path) &&
+    return path.length > 0 && !hasPathControl(path) && !/[\\:*?"<>|]/.test(path) &&
         path.split("/").every(part => part && part.trim() === part && !part.startsWith(".") &&
             !part.endsWith(".") && !/^(node_modules|_suite_staging|con|prn|aux|nul|com[1-9]|lpt[1-9])($|\.)/i.test(part) &&
             !part.includes(".conflict-"));

@@ -6,7 +6,7 @@ import { getAndroidVaultRoot } from "./onedrive-android-vault";
 const MICROSOFT_CLIENT_ID = "0ad3b293-4c9e-4d7a-94a3-7043c8bb6248";
 const MICROSOFT_REDIRECT_URI = "obsidian://smartkeep-connect-onedrive";
 const MICROSOFT_SCOPE = "offline_access User.Read Files.ReadWrite.AppFolder";
-import { DEFAULT_SETTINGS, SharedSmartMDState, SmartMDSettings, hasUnfinishedOneDriveSetup, mergeSettings, newId, sharedStateForSync } from "./types";
+import { SharedSmartMDState, SmartMDSettings, hasUnfinishedOneDriveSetup, mergeSettings, newId, sharedStateForSync } from "./types";
 
 const MICROSOFT_SECRET = "obsidian-suite-microsoft-token";
 const AI_SECRET = "obsidian-suite-ai-key";
@@ -95,7 +95,7 @@ export class SmartMDStore {
         if (!raw.suiteV2) {
             try {
                 const adapter = this.app.vault.adapter;
-                const legacyPath = ".obsidian/plugins/smartkeep-connect/data.json";
+                const legacyPath = `${this.app.vault.configDir}/plugins/smartkeep-connect/data.json`;
                 if (await adapter.exists(legacyPath)) {
                     const legacyText = await adapter.read(legacyPath);
                     const legacyJson = JSON.parse(legacyText);
@@ -177,7 +177,7 @@ export class SmartMDStore {
             oneDrive.status = "paused";
             oneDrive.lastError = "检测到知识库位置、设备身份或安装授权变化，执行权限已禁用；历史基线与未决事项仅供人工核查，不得自动恢复同步。";
             oneDrive.deviceId = newId("device");
-            if (isolatedPrior && localProof) (this.settings.local as any).oneDriveScopeIsolation = {
+            if (isolatedPrior && localProof) this.settings.local.oneDriveScopeIsolation = {
                 accountId: String(this.settings.local.microsoftAccountId || ""),
                 physicalRoot: this.approvedVaultRoot, proofId: localProof, deviceId: oneDrive.deviceId,
                 prior: isolatedPrior, isolatedAt: Date.now(),
@@ -343,22 +343,25 @@ export class SmartMDStore {
         await this.save();
     }
 
-    private secretStorage(): any {
+    private secretStorage(): (App["secretStorage"] & {
+        deleteSecret?: (key: string) => void | Promise<void>;
+        removeSecret?: (key: string) => void | Promise<void>;
+    }) | null {
         try {
-            return (this.app as any).secretStorage;
+            return this.app.secretStorage;
         } catch {
             return null;
         }
     }
 
     private localSecretKey(name: string): string {
-        const adapter = this.app.vault.adapter as any;
+        const adapter = this.app.vault.adapter as App["vault"]["adapter"] & { basePath?: string; fullPath?: string };
         const vaultLocation = String(adapter?.basePath || adapter?.fullPath || this.app.vault.getName());
         return `smartmd:device-secret:${vaultLocation}:${name}`;
     }
 
     private legacyLocalSecretKey(name: string): string {
-        const adapter = this.app.vault.adapter as any;
+        const adapter = this.app.vault.adapter as App["vault"]["adapter"] & { basePath?: string; fullPath?: string };
         const vaultLocation = String(adapter?.basePath || adapter?.fullPath || this.app.vault.getName());
         return `smartkeep-connect:device-secret:${vaultLocation}:${name}`;
     }
@@ -998,9 +1001,7 @@ export class MicrosoftAuth {
         const response = await this.requestGraph(pathOrUrl, options);
         if (response.status >= 400) {
             if (this.isGraphAuthFailure(response)) {
-                const error: any = new Error("微软授权已失效，请重新登录。");
-                error.status = response.status;
-                throw error;
+                throw Object.assign(new Error("微软授权已失效，请重新登录。"), { status: response.status });
             }
             const errObj = response.json?.error || {};
             const code = String(errObj.code || response.json?.error || `HTTP_${response.status}`);

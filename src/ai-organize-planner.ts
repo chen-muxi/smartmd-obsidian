@@ -203,7 +203,7 @@ export class OrganizePlanner {
             if (!Array.isArray(reply) || reply.length > batchSize * 6) throw new Error("模型没有返回有效的整理方案。");
             for (const item of reply) {
                 if (!item || typeof item !== "object") throw new Error("模型返回了无法识别的整理项。");
-                const { kind, fileId, reason, to, before, after, targetId, fromPath } = item as Record<string, unknown>;
+                const { kind, fileId, reason, to, before, after, targetId, fromPath } = item;
                 if (kind === "moveFolder" && typeof fromPath === "string" && typeof to === "string" && typeof reason === "string") {
                     validateOrganizePath(fromPath);
                     validateOrganizePath(to);

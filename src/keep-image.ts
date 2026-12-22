@@ -33,7 +33,7 @@ export async function compressPicture(source: ArrayBuffer, path: string, pixelLi
     if (!mime || source.byteLength<12 || source.byteLength>maxPictureInput || !stillImage(input,mime))
         throw new Error("Unsupported picture");
     const picture = await createImageBitmap(new Blob([source],{type:mime}));
-    const canvas = document.createElement("canvas");
+    const canvas = createEl("canvas");
     try {
         const ctx = canvas.getContext("2d");
         if (!ctx || !picture.width || !picture.height) throw new Error("Image unavailable");

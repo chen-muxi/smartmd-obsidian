@@ -1,3 +1,4 @@
+import { hasPathControl } from "./filter-matcher";
 import type { DataAdapter } from "obsidian";
 
 type AndroidPathAdapter = Pick<DataAdapter, "getResourcePath"> & {
@@ -11,7 +12,7 @@ export function getAndroidAppStorageRoot(adapter: DataAdapter): string {
     try {
         const relativeRoot = native.getFullPath("").replace(/\/+$/, "");
         if (!relativeRoot || relativeRoot === "." || relativeRoot === ".." ||
-            /[/\\\u0000-\u001f]/.test(relativeRoot)) return "";
+            hasPathControl(relativeRoot) || /[/\\]/.test(relativeRoot)) return "";
         const resource = new URL(adapter.getResourcePath(""));
         if (resource.origin !== "http://localhost" || resource.username || resource.password ||
             resource.search || resource.hash) return "";
@@ -37,7 +38,7 @@ export function getAndroidVaultRoot(adapter: DataAdapter): string {
         const root = decodeURIComponent(resource.pathname.slice("/_capacitor_file_".length)).replace(/\/+$/, "");
         const relative = /^\/storage\/(?:emulated\/[0-9]+|[a-f0-9]{4}-[a-f0-9]{4})\/(.+)$/i.exec(root)?.[1];
         if (!relative || /^(?:Android|\.)(?:\/|$)/i.test(relative) ||
-            relative.split("/").some(part => !part || part === "." || part === ".." || /[\\:\u0000-\u001f]/.test(part))) return "";
+            relative.split("/").some(part => !part || part === "." || part === ".." || hasPathControl(part) || /[\\:]/.test(part))) return "";
         return native.getFullPath("").replace(/\/+$/, "") === root ? root : "";
     } catch {
         return "";

@@ -222,7 +222,7 @@ export class KeepApi {
             (pending.operation ? id(pending.operation) : "by-request-key/"+id(pending.key)))) throw new Error(localize("仅可核对迁移回执"));
         const valid = (t: Token) => t && t.site === state.site && t.library_id === state.library &&
             t.device_id === state.device && t.mode_epoch === (recovery || state.epoch) &&
-            t.mode === (recovery ? pending!.target : state.mode === "B" ? "sync" : "publish_only");
+            t.mode === (recovery ? pending.target : state.mode === "B" ? "sync" : "publish_only");
         if (!valid(token)) throw new Error(localize("请重新授权当前库"));
         if (token.expires <= Date.now() + 30000) {
             this.refreshing ||= this.token(state.site, {

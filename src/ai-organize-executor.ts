@@ -1,3 +1,4 @@
+import { hasPathControl } from "./filter-matcher";
 import { undoLifetime } from "./ai-message-undo";
 
 export const organizeAttachmentExtensions = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "pdf"]);
@@ -94,7 +95,7 @@ export function matchesOrganizeFile(entry: VaultEntry | null, identity: string |
 
 export function validateOrganizePath(path: string): void {
     if (typeof path !== "string" || path.length > 240 || path !== path.normalize("NFC") ||
-        path.split("/").some(part => !part || part.startsWith(".") || /[\\<>:"|?*\u0000-\u001f]|[. ]$/.test(part)
+        path.split("/").some(part => !part || part.startsWith(".") || hasPathControl(part) || /[\\<>:"|?*]|[. ]$/.test(part)
             || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
         throw new Error("无法安全使用路径：" + path);
     }

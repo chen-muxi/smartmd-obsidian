@@ -323,7 +323,7 @@ export class KeepSync {
                     throw error;
                 }
             }
-            const pending = s.transition!;
+            const pending = s.transition;
             const receipt = pending.operation ? await this.api.call(s,"/operations/"+id(pending.operation))
                 : await this.api.receipt(s,pending.key,"mode_transition",pending.digest);
             if (!pending.operation && receipt.state === "abandoned") {

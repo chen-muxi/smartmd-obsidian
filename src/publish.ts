@@ -17,8 +17,6 @@ import {
     PublishedSpace,
     PublishPendingOperation,
     PublishScope,
-    type PublishRegion,
-    SMARTMD_PUBLISH_SITES,
 } from "./types";
 import { OperationAuthority, RunState, RunTicket } from "./operation-authority";
 
@@ -69,6 +67,11 @@ function relativeToScope(scope: PublishScope, file: TFile): string {
     return normalize(file.path).slice(root.length + 1);
 }
 
+function publishFailureMessage(error: unknown): string {
+    if (error && typeof error === "object" && "message" in error && error.message) return String(error.message);
+    return String(error);
+}
+
 async function confirm(app: App, title: string, body: string, confirmText: string): Promise<boolean> {
     return await new Promise((resolve) => {
         const modal = new ConfirmModal(app, title, body, confirmText, resolve);
@@ -111,6 +114,47 @@ export class ConfirmModal extends Modal {
         this.settled = true;
         this.finish(value);
     }
+}
+
+export function confirmOperation(app: App, message: string): Promise<boolean> {
+    return confirm(app, "SmartMD", message, localize("确认"));
+}
+
+export class PublishInputModal extends Modal {
+    private input?: HTMLInputElement;
+    private settled = false;
+    constructor(app: App, private label: string, private secret: boolean,
+        private finish: (value: string | null) => void) { super(app); }
+
+    onOpen(): void {
+        this.titleEl.setText(this.label);
+        const input = this.input = this.contentEl.createEl("input", {
+            attr: { type: this.secret ? "password" : "text", "aria-label": this.label, autocomplete: "off" }
+        });
+        const actions = this.contentEl.createDiv({ cls: "smartmd-modal-actions" });
+        actions.createEl("button", { text: localize("取消") }).onclick = () => this.close();
+        actions.createEl("button", { text: localize("确认"), cls: "mod-cta" }).onclick = () => {
+            this.finishOnce(input.value);
+            this.close();
+        };
+        input.focus();
+    }
+
+    onClose(): void {
+        if (this.input) this.input.value = "";
+        this.contentEl.empty();
+        this.finishOnce(null);
+    }
+
+    private finishOnce(value: string | null): void {
+        if (this.settled) return;
+        this.settled = true;
+        this.finish(value);
+    }
+}
+
+function askInput(app: App, label: string, secret = false): Promise<string | null> {
+    return new Promise(resolve => new PublishInputModal(app, label, secret, resolve).open());
 }
 
 export class PublishSetupModal extends Modal {
@@ -221,8 +265,8 @@ export class PublishSetupModal extends Modal {
             try {
                 await this.submit({ title: titleValue, access: this.access, password: pwdValue });
                 this.close();
-            } catch (error: any) {
-                status.setText(localize("发布失败：{0}", localizeMessage(String(error?.message || error))));
+            } catch (error: unknown) {
+                status.setText(localize("发布失败：{0}", localizeMessage(publishFailureMessage(error))));
                 status.addClass("smartmd-warning");
                 cancel.disabled = false;
                 publish.disabled = false;
@@ -453,7 +497,7 @@ class FeedbackModal extends Modal {
                 this.render();
             };
             actions.createEl("button", { text: localize("不采纳") }).onclick = async () => {
-                const reason = window.prompt(localize("请填写不采纳的简短理由"));
+                const reason = await askInput(this.app, localize("请填写不采纳的简短理由"));
                 if (!reason?.trim()) return;
                 if (!this.isCurrent()) return;
                 await this.service.setFeedbackStatus(this.space.id, item.id, "rejected", reason.trim());
@@ -1166,12 +1210,12 @@ export class PublishService {
             this.accountSpaceIds = new Set<string>(remotes.map((remote: any) => String(remote.id)));
             this.accountSpaceAccount = account;
             await this.store.save();
-          } catch (error: any) {
+          } catch (error: unknown) {
             if (!isCurrent()) return;
             for (const space of this.spaces()) {
                 if (this.isBusy(space)) continue;
                 space.operationStatus = "failed";
-                space.statusMessage = `对账失败，上一正常版本保持不变：${String(error?.message || error)}`;
+                space.statusMessage = `对账失败，上一正常版本保持不变：${publishFailureMessage(error)}`;
             }
             await this.store.save();
           }
@@ -1317,9 +1361,9 @@ export class PublishService {
                 if (!isCurrent()) throw new Error("发布登录已变化，请重新开始操作");
                 await this.createSpace(preview, options);
             }, () => this.activePreviews.delete(previewKey)).open();
-        } catch (error: any) {
+        } catch (error: unknown) {
             this.activePreviews.delete(previewKey);
-            new Notice(localize("发布预览失败：{0}", localizeMessage(String(error?.message || error))), 7000);
+            new Notice(localize("发布预览失败：{0}", localizeMessage(publishFailureMessage(error))), 7000);
         }
     }
 
@@ -1488,7 +1532,7 @@ export class PublishService {
             await this.store.save();
             new Notice(localize("发布完成：{0} 篇文档", preview.files.length));
         } catch (error) {
-            const status = Number((error as any)?.status || 0);
+            const status = Number(error?.status || 0);
             if (!remoteId && status >= 400 && status < 500 && status !== 408) {
                 delete local.pendingPublishCreates[requestId];
                 await this.store.save();
@@ -1701,7 +1745,7 @@ export class PublishService {
             space.statusMessage = "云端已切换为完整新版本";
             await this.store.save();
             new Notice(localize("云端已更新为本地最新版"));
-        } catch (error: any) {
+        } catch (error: unknown) {
             await this.handleOperationFailure(space, error);
             throw error;
         }
@@ -1740,7 +1784,7 @@ export class PublishService {
         }
         let password = "";
         if (access === "password") {
-            password = window.prompt(localize("请输入至少 6 个字符的访问密码")) || "";
+            password = await askInput(this.app, localize("请输入至少 6 个字符的访问密码"), true) || "";
             if (password.length < 6) {
                 if (isCurrent()) await this.cancelReservedConfirmation(spaceId);
                 return void new Notice(localize("访问密码至少需要 6 个字符"));
@@ -1777,7 +1821,7 @@ export class PublishService {
             space.reconciliationStatus = "matched";
             space.statusMessage = "访问方式已生效，旧访问资格已失效";
             await this.store.save();
-        } catch (error: any) {
+        } catch (error: unknown) {
             await this.handleOperationFailure(space, error);
             throw error;
         } finally {
@@ -2067,7 +2111,7 @@ export class PublishService {
             this.forgetSpace(existing);
             this.feedbackChanged?.();
             await this.store.save();
-        } catch (error: any) {
+        } catch (error: unknown) {
             await this.handleOperationFailure(existing, error);
             throw error;
         } finally {
@@ -2122,9 +2166,9 @@ export class PublishService {
             if (response.status === 204) return {} as T;
             if (json && typeof json === "object") return json as T;
             return {} as T;
-        } catch (error: any) {
+        } catch (error: unknown) {
             if (!quiet && !this.disposed && !this.signingOut && epoch === this.reconciliationEpoch) {
-                new Notice(localize("发布服务不可用：{0}", localizeMessage(String(error.message || error))), 7000);
+                new Notice(localize("发布服务不可用：{0}", localizeMessage(publishFailureMessage(error))), 7000);
             }
             throw error;
         }
@@ -2204,9 +2248,9 @@ export class PublishService {
                 space.statusMessage = "已通过原业务凭证找回首次发布结果";
                 delete pending[requestId];
                 changed = true;
-            } catch (error: any) {
+            } catch (error: unknown) {
                 space.operationStatus = "failed";
-                space.statusMessage = `首次发布尚未确认，保留原业务凭证等待重新对账：${String(error?.message || error)}`;
+                space.statusMessage = `首次发布尚未确认，保留原业务凭证等待重新对账：${publishFailureMessage(error)}`;
                 changed = true;
             }
         }
@@ -2233,8 +2277,8 @@ export class PublishService {
         }
     }
 
-    private async handleOperationFailure(space: PublishedSpace, error: any): Promise<void> {
-        if (Number(error?.status) === 409) {
+    private async handleOperationFailure(space: PublishedSpace, error: unknown): Promise<void> {
+        if (error && typeof error === "object" && "status" in error && Number(error.status) === 409) {
             space.pendingOperation = undefined;
             space.operationStatus = "needs_confirmation";
             space.reconciliationStatus = "pending_confirmation";
@@ -2244,7 +2288,7 @@ export class PublishService {
             return;
         }
         space.operationStatus = "failed";
-        space.statusMessage = `本次操作失败，上一正常版本保持不变：${String(error?.message || error)}`;
+        space.statusMessage = `本次操作失败，上一正常版本保持不变：${publishFailureMessage(error)}`;
         await this.store.save();
     }
 

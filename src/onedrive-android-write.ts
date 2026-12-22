@@ -1,9 +1,10 @@
+import { hasPathControl } from "./filter-matcher";
 import type { DataAdapter, TFile, Vault } from "obsidian";
 import { getAndroidAppStorageRoot } from "./onedrive-android-vault";
 
 function safeRelative(path: string): boolean {
     return Boolean(path) && path.split("/").every(
-        part => part && part !== "." && part !== ".." && !/[\\:\u0000-\u001f]/.test(part),
+        part => part && part !== "." && part !== ".." && !hasPathControl(part) && !/[\\:]/.test(part),
     );
 }
 

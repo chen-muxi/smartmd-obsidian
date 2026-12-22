@@ -172,6 +172,18 @@ interface IdenticalRegistration {
     fileStates: Record<string,SyncFileState>; before:Partial<OneDriveSyncSettings>;
 }
 
+export interface PriorBindingArchive {
+    accountId: string;
+    deviceId: string;
+    proofId: string;
+    physicalRoot: string;
+    rootPhysicalIdentity: string;
+    newCloudVaultId: string;
+    priorOneDrive: OneDriveSyncSettings;
+    priorDigest: string;
+    isolation: NonNullable<LocalSmartMDState["oneDriveScopeIsolation"]>;
+}
+
 export interface OneDriveSyncSettings {
     sharedSettingsApproved?: boolean;
     sharedUploadApproved?: boolean;
@@ -275,7 +287,7 @@ export interface OneDriveSyncSettings {
     failedDiagnostics?: SyncFailureDiagnostic[];
     /** Local-only; do not include in shared OneDrive state. */
     firstCommitJournal?: {
-        priorBindingArchive?: unknown;
+        priorBindingArchive?: PriorBindingArchive;
 
         ticketId: string;
         digest: string;
@@ -396,7 +408,14 @@ export interface LocalSmartMDState {
         publishRegion?: PublishRegion; account:string; requestId:string; syncId:string;
         title:string; access:string; scope:PublishScope; confirmationVault:string; createdAt:number; status?:string;
     }>;
-    oneDriveScopeIsolation?: {prior:OneDriveSyncSettings; accountId?:string};
+    oneDriveScopeIsolation?: {
+        prior: OneDriveSyncSettings;
+        accountId?: string;
+        physicalRoot?: string;
+        proofId?: string;
+        deviceId?: string;
+        isolatedAt?: number;
+    };
     oneDrive: OneDriveSyncSettings;
     externalBindings: ExternalFolderBinding[];
     externalRecoveryArchives: any[];

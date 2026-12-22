@@ -155,7 +155,7 @@ export class AIEditorView extends ItemView {
         this.registerEvent(this.app.vault.on("rename", file => this.invalidateFile(file)));
         this.registerEvent(this.app.vault.on("delete", file => this.invalidateFile(file)));
         if (typeof document !== "undefined") {
-            this.registerDomEvent(document, "selectionchange", () => this.observeContextChange());
+            this.registerDomEvent(this.containerEl.ownerDocument, "selectionchange", () => this.observeContextChange());
         }
         this.render();
         this.app.workspace.onLayoutReady(() => {

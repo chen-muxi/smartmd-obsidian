@@ -109,7 +109,7 @@ export class SmartKeepAuth {
                 accessToken: json.accessToken,
                 region,
                 expiresAt: Number(json.expiresAt || Date.now() + 30 * 24 * 60 * 60 * 1000),
-            } as SmartKeepSession));
+            } satisfies SmartKeepSession));
             this.store.settings.local.smartkeepAccountId = String(account.id || "");
             this.store.settings.local.smartkeepAccountName = String(account.displayName || "SmartKeep 用户");
             await this.store.save();

@@ -1,3 +1,4 @@
+import { hasPathControl } from "./filter-matcher";
 import { App } from "obsidian";
 import { getAndroidVaultRoot } from "./onedrive-android-vault";
 import type { AndroidFirstDownload } from "./types";
@@ -272,7 +273,7 @@ export async function inspectAndroidReceiverCandidateInventory(
         bindingAuthorized: false, independentPhysicalRootVerified: false,
     });
     const safe = (path: string) => Boolean(path) && path.split("/").every(
-        part => part && part !== "." && part !== ".." && !/[\\:\u0000-\u001f]/.test(part),
+        part => part && part !== "." && part !== ".." && !hasPathControl(part) && !/[\\:]/.test(part),
     );
     const currentRoot = () => vault.adapter === adapter && getAndroidVaultRoot(adapter) === root;
     if (!root || vault.configDir !== ".obsidian") return result("BLOCKED", "ANDROID_PRIVATE_VAULT_UNPROVEN");

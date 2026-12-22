@@ -122,3 +122,21 @@ export class OperationAuthority {
         control.stopWaiters.clear();
     }
 }
+
+/** Cleanup must run even on a partial write. Keep both causes if cleanup also fails. */
+export async function withStagingCleanup<T>(operation: () => Promise<T>, cleanup: () => Promise<void>): Promise<T> {
+    let result: T;
+    try {
+        result = await operation();
+    } catch (failure) {
+        try {
+            await cleanup();
+        } catch (cleanupError) {
+            const message = cleanupError instanceof Error ? cleanupError.message : "Staging cleanup failed";
+            throw new AggregateError([failure, cleanupError], message);
+        }
+        throw failure;
+    }
+    await cleanup();
+    return result;
+}

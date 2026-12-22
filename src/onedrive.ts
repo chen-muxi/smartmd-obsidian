@@ -1,3 +1,4 @@
+import { hasPathControl } from "./filter-matcher";
 import { localize, localizeMessage } from "./localization";
 import {
     App,
@@ -19,11 +20,12 @@ import {
     type SyncFileState,
     SyncSummary,
     type OneDriveSyncSettings,
+    type PriorBindingArchive,
     SyncFailureCategory,
     ActionableRemediation,
     type AndroidFirstDownload,
 } from "./types";
-import { OperationAuthority, RunTicket } from "./operation-authority";
+import { OperationAuthority, RunTicket, withStagingCleanup } from "./operation-authority";
 import { inspectAndroidReceiverCandidateInventory, inspectReceiverCandidateInventory } from "./onedrive-receiver-audit";
 import { getAndroidAppStorageRoot } from "./onedrive-android-vault";
 import { placeAndroidStagedFile, replaceAndroidBinaryIfUnchanged, replaceAndroidMarkdownIfUnchanged } from "./onedrive-android-write";
@@ -41,6 +43,9 @@ type RemoteFile = {
     sha1Hash?: string;
     mtime?: number;
 };
+
+type DeltaNode = Omit<RemoteFile, "path" | "downloadUrl"> & { parentId: string; folder: boolean };
+type DeltaCache = { vaultId: string; rootId: string; deltaLink: string; nodes: Record<string, DeltaNode> };
 
 type LocalFile = {
     path: string;
@@ -168,7 +173,7 @@ type FirstCommitProposal = {
     conflicts: string[];
     unknown: string[];
     expiresAt: number;
-    priorBindingArchive?: any;
+    priorBindingArchive?: PriorBindingArchive;
 };
 
 type FirstCommitTicket = Readonly<{ ticketId: string; digest: string; expiresAt: number }>;
@@ -193,7 +198,7 @@ type FirstFileJournal = {
     updatedAt: number;
 };
 type FirstCommitJournal = {
-    priorBindingArchive?: any;
+    priorBindingArchive?: PriorBindingArchive;
     ticketId: string;
     digest: string;
     identity: { accountId: string; localVaultId: string; deviceId: string; cloudVaultId: string };
@@ -522,7 +527,7 @@ export class OneDriveSyncService {
     private firstFilePrepared: { ticket: FirstCommitTicket; journal: FirstFileJournal; generation: number } | null = null;
     private firstFileConsents = new WeakSet<object>();
     private firstFileJob: Promise<FileCopyDecision> | null = null;
-    private remoteDeltaCache: { vaultId: string; rootId: string; deltaLink: string; nodes: Record<string, any> } | null = null;
+    private remoteDeltaCache: DeltaCache | null = null;
     private pendingSharedImport: {
         accountId: string; vaultId: string; deviceId: string;
         localHash: string; remoteHash: string; fullPayloadHash: string;
@@ -1689,9 +1694,7 @@ export class OneDriveSyncService {
             if (storm.frozen) {
                 settings.status = "paused";
                 settings.lastError = storm.reason;
-                const error: any = new Error(storm.reason);
-                error.isDeletionFrozen = true;
-                throw error;
+                throw Object.assign(new Error(storm.reason), { isDeletionFrozen: true });
             }
         };
         // A pending marker pins an old version, not the current filter policy.
@@ -1972,7 +1975,7 @@ export class OneDriveSyncService {
 
     private identicalRegistrationIdentityMatches(snapshot: any): boolean {
         const settings = this.settings();
-        const root = String((this.app.vault.adapter as any)?.getBasePath?.() || "")
+        const root = String((this.app.vault.adapter as App["vault"]["adapter"] & { getBasePath?: () => string })?.getBasePath?.() || "")
             .replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
         return Boolean(snapshot && this.store.installationProofIsValid?.() === true &&
             root === snapshot.physicalRoot &&
@@ -2027,7 +2030,7 @@ export class OneDriveSyncService {
         const localVaultId = ownRecord?.snapshot.localVaultId || settings.vaultId;
         if (!accountId || !localVaultId || !cloudVaultId || localVaultId === cloudVaultId)
             throw new Error("账号或独立本地/云端库身份不可核实");
-        const rawRoot = String((this.app.vault.adapter as any)?.getBasePath?.() || "");
+        const rawRoot = String((this.app.vault.adapter as App["vault"]["adapter"] & { getBasePath?: () => string })?.getBasePath?.() || "");
         const paths = require("path").win32 as typeof import("path").win32;
         const root = paths.normalize(rawRoot);
         if (!/^[A-Za-z]:\\/.test(root) || root.length <= 3) throw new Error("无法核实Windows物理根");
@@ -3360,7 +3363,7 @@ export class OneDriveSyncService {
                 await this.store.saveWithIdentityGuard(() => this.assertCurrent(operation));
             }
             if (!firstSync && !prepared && !allRemote.length &&
-                Object.values(previous).some(item => Boolean((item as SyncFileState)?.remoteId))) {
+                Object.values(previous).some(item => Boolean(item?.remoteId))) {
                 // Confirm an empty delta against a full listing of the bound
                 // vault. An empty list never permits deleting a local copy.
                 allRemote = await this.remoteFiles(true, true);
@@ -3400,7 +3403,7 @@ export class OneDriveSyncService {
                 const candidates = [...allPaths].filter((path) => localMap.has(path) && remoteMap.has(path) && !previous[path]);
                 let cursor = 0;
                 let completed = 0;
-                const isMobile = typeof document !== "undefined" && document.body?.classList.contains("is-mobile");
+                const isMobile = Platform.isMobile;
                 const concurrency = isMobile ? 3 : 5;
                 const compareNext = async () => {
                     while (cursor < candidates.length) {
@@ -3710,7 +3713,8 @@ export class OneDriveSyncService {
                                     resultingId = uploaded.id || resultingId;
                                     resultingHash = await this.sha256Bytes(data);
                                 }
-                                const current = this.app.vault.getAbstractFileByPath(path) as TFile | null;
+                                const current = this.app.vault.getAbstractFileByPath(path);
+                                if (current && !(current instanceof TFile)) throw new Error("同步路径已变为文件夹");
                                 next[path] = {
                                     localMtime: takeCloud ? current?.stat.mtime || localItem.mtime : localItem.mtime,
                                     localSize: takeCloud ? current?.stat.size || localItem.size : localItem.size,
@@ -3790,7 +3794,8 @@ export class OneDriveSyncService {
                                 delete settings.pendingDeletions[path];
                                 const firstAndroidReceive = firstSync && Platform.isAndroidApp;
                                 const localHash = await this.download(operation, remoteItem, path, undefined, firstAndroidReceive);
-                                const downloaded = this.app.vault.getAbstractFileByPath(path) as TFile | null;
+                                const downloaded = this.app.vault.getAbstractFileByPath(path);
+                                if (downloaded && !(downloaded instanceof TFile)) throw new Error("下载路径已变为文件夹");
                                 next[path] = {
                                     localMtime: downloaded?.stat.mtime || Date.now(),
                                     localSize: downloaded?.stat.size || remoteItem.size,
@@ -4022,7 +4027,7 @@ export class OneDriveSyncService {
         const current = settings.fileStates || {};
         const accountId = String(this.store.settings.local.microsoftAccountId || "");
         const merged: Record<string, any> = { ...next };
-        for (const [path, record] of Object.entries(ledger) as [string, any][]) {
+        for (const [path, record] of Object.entries(ledger)) {
             if (!["FINAL_ACKNOWLEDGED", "CLEANUP_ISSUED", "CLEANUP_VERIFIED"]
                 .includes(String(record?.phase || ""))) continue;
             const baseline = current[path];
@@ -4418,7 +4423,7 @@ export class OneDriveSyncService {
             const settings = this.settings();
             const accountId = String(this.store.settings.local.microsoftAccountId || "");
             const released: Array<[string, any]> = [];
-            for (const [path, record] of Object.entries(ledger) as [string, any][]) {
+            for (const [path, record] of Object.entries(ledger)) {
                 const state = next[path];
                 if (record?.phase !== "CLEANUP_VERIFIED" || !state ||
                     record.motherPath !== path || record.direction !== "upload" ||
@@ -4491,7 +4496,7 @@ export class OneDriveSyncService {
     ): Promise<void> {
         this.assertCurrent(operation);
         let remote: RemoteFile | null | undefined = undefined;
-        if (typeof (this.auth as any)?.graph === "function") {
+        if (typeof this.auth?.graph === "function") {
             remote = await this.readRemoteFileMetadata(path, false);
         } else {
             remote = (await this.remoteFiles(false)).find((item) => item.path === path);
@@ -4647,7 +4652,7 @@ export class OneDriveSyncService {
 
     private androidFirstDownloadIntent(): AndroidFirstDownload | null {
         const settings = this.settings();
-        const intent = settings.androidFirstDownload as AndroidFirstDownload | undefined;
+        const intent = settings.androidFirstDownload;
         if (!intent) return null;
         if (intent.accountId !== this.store.settings.local.microsoftAccountId ||
             intent.vaultId !== settings.vaultId || intent.deviceId !== settings.deviceId ||
@@ -4880,7 +4885,7 @@ export class OneDriveSyncService {
             await this.store.save();
             this.vaultRegistryCache = null;
             return await contentHash(JSON.stringify(current));
-        } catch (error) {
+        } catch {
             // A failed save may leave the remote registry committed; never
             // drop the durable identity of the original bootstrap operation.
             settings.emptyAppFolderBootstrap = journal;
@@ -4899,7 +4904,7 @@ export class OneDriveSyncService {
         const root = paths.normalize((this.app.vault.adapter as { getBasePath(): string } & App["vault"]["adapter"]).getBasePath());
         const parts = path.split("/");
         const stop = () => new Error(localize("请先核对文件路径或链接：{0}", path));
-        if (!paths.isAbsolute(root) || parts.some(part => !part || /[\\:*?"<>|\u0000-\u001f]|[. ]$/.test(part) ||
+        if (!paths.isAbsolute(root) || parts.some(part => !part || hasPathControl(part) || /[\\:*?"<>|]|[. ]$/.test(part) ||
             /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))) throw stop();
         let current = root;
         for (let i = -1; i < parts.length; i++) {
@@ -5020,13 +5025,14 @@ export class OneDriveSyncService {
         return true;
     }
 
-    private assertIndependentCopyScope(archive: any): void {
+    private assertIndependentCopyScope(archive: PriorBindingArchive | undefined): void {
+        if (!archive) throw new Error("独立副本的历史记录缺失");
         requireWindowsHost();
         const settings = this.settings();
         const local: any = this.store.settings.local;
         const fs = require("fs") as typeof import("fs");
         const path = require("path").win32 as typeof import("path").win32;
-        const root = path.normalize(String((this.app.vault.adapter as any).getBasePath?.() || ""));
+        const root = path.normalize(String((this.app.vault.adapter as App["vault"]["adapter"] & { getBasePath?: () => string }).getBasePath?.() || ""));
         if (!archive || local.microsoftAccountId !== archive.accountId ||
             settings.deviceId !== archive.deviceId || settings.installationProofId !== archive.proofId ||
             this.store.installationProofIsValid?.() !== true ||
@@ -5048,7 +5054,7 @@ export class OneDriveSyncService {
             JSON.stringify(archive.isolation) !== JSON.stringify(local.oneDriveScopeIsolation) ||
             JSON.stringify(archive.priorOneDrive) !== JSON.stringify(archive.isolation.prior))
             throw new Error("独立副本旧完整历史、未决事项或当前许可已变化");
-        const registration = settings.firstCommitJournal as FirstCommitJournal | undefined;
+        const registration = settings.firstCommitJournal;
         if (registration?.priorBindingArchive) {
             if (JSON.stringify(registration.priorBindingArchive) !== JSON.stringify(archive) ||
                 registration.identity.accountId !== archive.accountId || registration.identity.deviceId !== archive.deviceId ||
@@ -5133,7 +5139,7 @@ export class OneDriveSyncService {
         const settings = this.settings();
         const accountId = String(this.store.settings.local.microsoftAccountId || "");
         const priorBindingArchive = await this.captureIndependentCopyArchive(input?.cloudVaultId || "");
-        if (settings.firstSyncCompleted || ((settings as any).firstCommitJournal && !priorBindingArchive)) {
+        if (settings.firstSyncCompleted || (settings.firstCommitJournal && !priorBindingArchive)) {
             throw new Error("首次同步状态或历史提交尚未对账，不能签发新票据。");
         }
         if (!input || input.mode !== "create_new" || !input.registryEtag || !input.snapshotDigest
@@ -5215,7 +5221,7 @@ export class OneDriveSyncService {
             || ticket.ticketId !== staged.ticket.ticketId
             || ticket.digest !== staged.ticket.digest || ticket.expiresAt !== staged.ticket.expiresAt
             || Date.now() >= ticket.expiresAt || settings.firstSyncCompleted
-            || ((settings as any).firstCommitJournal && !staged?.proposal.priorBindingArchive) || this.firstCommitInFlight) {
+            || (settings.firstCommitJournal && !staged?.proposal.priorBindingArchive) || this.firstCommitInFlight) {
             return blocked("最终确认票据失效、已使用或存在未对账事务。");
         }
         const proposal = staged.proposal;
@@ -5252,7 +5258,7 @@ export class OneDriveSyncService {
             || this.approvedFirstCommitTicketId !== ticket?.ticketId
             || this.firstCommitStaged?.ticket.ticketId !== ticket?.ticketId
             || this.firstCommitStaged?.ticket.digest !== ticket?.digest
-            || ((settings as any).firstCommitJournal && !proposal.priorBindingArchive)) {
+            || (settings.firstCommitJournal && !proposal.priorBindingArchive)) {
             return blocked("事务执行入口缺少有效的最终用户确认能力票据。");
         }
         try {
@@ -5285,7 +5291,7 @@ export class OneDriveSyncService {
             stage: "REGISTERING",
             updatedAt: Date.now(),
         };
-        (settings as any).firstCommitJournal = journal;
+        settings.firstCommitJournal = journal;
         if (proposal.priorBindingArchive) {
             // Original completed journals remain recoverable inside this new durable operation.
             delete settings.firstFileJournal;
@@ -5307,7 +5313,7 @@ export class OneDriveSyncService {
                 try { await this.store.saveWithIdentityGuard(() => this.assertIndependentCopyScope(proposal.priorBindingArchive)); } catch { /* Preserve the original failure and the in-memory operation journal. */ }
                 return blocked("新副本原操作持久结果待核实，旧历史和基线保留，未执行云端写入。");
             }
-            delete (settings as any).firstCommitJournal;
+            delete settings.firstCommitJournal;
             return blocked("无法持久保存提交票据，未执行任何云端写入。");
         }
         this.activeRegistrationTicket = ticket.ticketId;
@@ -5339,7 +5345,7 @@ export class OneDriveSyncService {
     private async inspectFirstCommitJournal(): Promise<{
         stage: string; cloudVaultId: string;
     } | null> {
-        const j = (this.settings() as any).firstCommitJournal as FirstCommitJournal | undefined;
+        const j = this.settings().firstCommitJournal;
         if (!j) return null;
         return { stage: j.stage, cloudVaultId: j.identity.cloudVaultId };
     }
@@ -5347,7 +5353,7 @@ export class OneDriveSyncService {
     // After a crash / network ambiguity, only GET and a verified local journal update are allowed.
     // This method never resubmits the previous PUT or starts file transfers.
     private async reconcileFirstCommitJournal(): Promise<FirstCommitDecision> {
-        const journal = (this.settings() as any).firstCommitJournal as FirstCommitJournal | undefined;
+        const journal = this.settings().firstCommitJournal;
         if (!journal) return { status: "BLOCKED", reason: "本设备无待对账事务。" };
         const local = this.store.settings.local;
         if (String(local.microsoftAccountId || "") !== journal.identity.accountId
@@ -5441,7 +5447,7 @@ export class OneDriveSyncService {
         if (this.identicalRegistrationBlocked()) throw new Error("原同内容登记未核实，禁止首轮文件传输");
         const settings = this.settings();
         const account = this.store.settings.local;
-        const registered = settings.firstCommitJournal as FirstCommitJournal | undefined;
+        const registered = settings.firstCommitJournal;
         if (registered?.priorBindingArchive) {
             if (registered.priorBindingArchive.newCloudVaultId !== journal.cloudVaultId) throw new Error("新独立副本目标与原批准不同");
             this.assertIndependentCopyScope(registered.priorBindingArchive);
@@ -5518,7 +5524,7 @@ export class OneDriveSyncService {
     // This stages only a NEW, empty, registered cloud copy. It never writes.
     private async prepareFirstFileTransfer(approvedVersions: string[], generation: number): Promise<FirstCommitTicket> {
         const settings = this.settings();
-        const registration = settings.firstCommitJournal as FirstCommitJournal | undefined;
+        const registration = settings.firstCommitJournal;
         if (!registration || registration.stage !== "REGISTERED" || settings.firstFileJournal
             || this.firstFileJob || this.firstFilePrepared || this.running) {
             throw new Error("云端注册事务尚未安全完成或存在未对账的首次文件事务。");
@@ -5644,13 +5650,13 @@ export class OneDriveSyncService {
                 // Persist the only possibly dispatched file before attempting its write.
                 durable.activeUploadPath = file.path;
                 durable.sourceMtimeByPath = { ...durable.sourceMtimeByPath, [file.path]: file.mtime };
-                await (this.store as SmartMDStore).save();
+                await this.store.save();
                 const before = this.previewVaultId;
                 this.previewVaultId = durable.cloudVaultId;
                 let result: any;
                 try {
                     // A null destination selects an exclusive upload session for a new file.
-                    const archive = (settings.firstCommitJournal as FirstCommitJournal | undefined)?.priorBindingArchive;
+                    const archive = settings.firstCommitJournal?.priorBindingArchive;
                     const guard = () => {
                         if (generation !== this.resumedApprovalGeneration || settings.firstFileJournal !== durable ||
                             durable.stage !== "TRANSFERRING") throw new Error("独立副本文件操作已暂停或变化");
@@ -5951,7 +5957,7 @@ export class OneDriveSyncService {
         // A successful first upload must also persist exact per-file baselines.
         // Without these, a later incremental sync cannot distinguish an
         // existing note from an untracked local/cloud change.
-        const registration = settings.firstCommitJournal as FirstCommitJournal | undefined;
+        const registration = settings.firstCommitJournal;
         const archive = registration?.priorBindingArchive;
         if (archive) this.assertIndependentCopyScope(archive);
         if (Object.keys(settings.fileStates || {}).length && !archive) {
@@ -5999,7 +6005,7 @@ export class OneDriveSyncService {
         if (archive) {
             const local: any = this.store.settings.local;
             const histories = local.oneDriveBindingHistory || [];
-            const history = { operationId: registration!.ticketId, cloudVaultId: journal.cloudVaultId,
+            const history = { operationId: registration.ticketId, cloudVaultId: journal.cloudVaultId,
                 priorDigest: archive.priorDigest, archive, newFileStates: baselines };
             const existing = histories.find((h: any) => h.operationId === history.operationId);
             if (existing && JSON.stringify(existing) !== JSON.stringify(history)) throw new Error("新绑定归档原操作不一致");
@@ -6014,7 +6020,7 @@ export class OneDriveSyncService {
                     persisted.oneDrive.firstFileJournal?.stage !== "FILES_COPIED" ||
                     persisted.accountId !== archive.accountId ||
                     JSON.stringify(persisted.oneDrive.firstCommitJournal) !== JSON.stringify(registration) ||
-                    !persisted.oneDriveBindingHistory?.some((h: any) => h.operationId === registration!.ticketId &&
+                    !persisted.oneDriveBindingHistory?.some((h: any) => h.operationId === registration.ticketId &&
                         h.cloudVaultId === journal.cloudVaultId && h.priorDigest === archive.priorDigest &&
                         JSON.stringify(h.archive) === JSON.stringify(archive) && JSON.stringify(h.newFileStates) === JSON.stringify(baselines)))
                     throw new Error("新独立绑定与旧历史归档尚未同时实际持久核实");
@@ -6040,7 +6046,7 @@ export class OneDriveSyncService {
     }
 
     private async reconcileFirstFileTransfer(): Promise<FileCopyDecision> {
-        const journal = this.settings().firstFileJournal as FirstFileJournal | undefined;
+        const journal = this.settings().firstFileJournal;
         if (!journal) return { status: "BLOCKED", reason: "没有待对账的文件事务。" };
         const ruleDigest = await contentHash(JSON.stringify([
             this.maxBytes(), this.settings().ignorePatterns || [],
@@ -6224,7 +6230,7 @@ export class OneDriveSyncService {
         vault: RemoteVault,
         expected?: { etag: string; vaults: RemoteVault[] },
     ): Promise<void> {
-        const journal = (this.settings() as any).firstCommitJournal as FirstCommitJournal | undefined;
+        const journal = this.settings().firstCommitJournal;
         if (!this.activeRegistrationTicket || !expected?.etag || !this.registryReadIsTrusted
             || this.approvedFirstCommitTicketId !== this.activeRegistrationTicket
             || this.firstCommitStaged?.ticket.ticketId !== this.activeRegistrationTicket
@@ -6254,7 +6260,7 @@ export class OneDriveSyncService {
         const registrationGuard = () => {
             const staged = this.firstCommitStaged;
             const ticketId = this.activeRegistrationTicket;
-            const liveJournal = (this.settings() as any).firstCommitJournal as FirstCommitJournal | undefined;
+            const liveJournal = this.settings().firstCommitJournal;
             if (!ticketId || this.approvedFirstCommitTicketId !== ticketId ||
                 staged?.generation !== this.resumedApprovalGeneration ||
                 staged?.ticket.ticketId !== ticketId ||
@@ -6324,7 +6330,7 @@ export class OneDriveSyncService {
     }
 
     private async token(forceRefresh = false): Promise<string> {
-        const token = await (this.auth as any).getAccessToken(forceRefresh);
+        const token = await this.auth.getAccessToken(forceRefresh);
         if (!token) throw new Error("请先登录微软账号并授权 OneDrive");
         return token;
     }
@@ -6337,7 +6343,7 @@ export class OneDriveSyncService {
         // MicrosoftAuth.requestGraph calls this synchronously after every
         // access-token/401-refresh await, immediately before requestUrl.
         beforeDispatch?.();
-        const result = await (this.auth as any).graph(url, {
+        const result = await this.auth.graph(url, {
             method, body, headers, beforeDispatch,
         });
         beforeDispatch?.();
@@ -6478,7 +6484,7 @@ export class OneDriveSyncService {
             (Platform.isAndroidApp ? ":" + encodeURIComponent(String(this.settings().installationProofId || "")) : "");
     }
 
-    private loadRemoteDeltaCache(): { vaultId: string; rootId: string; deltaLink: string; nodes: Record<string, any> } {
+    private loadRemoteDeltaCache(): DeltaCache {
         const vaultId = String(this.settings().vaultId || "");
         if (this.remoteDeltaCache?.vaultId === vaultId) return this.remoteDeltaCache;
         try {
@@ -6492,7 +6498,7 @@ export class OneDriveSyncService {
         return this.remoteDeltaCache;
     }
 
-    private saveRemoteDeltaCache(cache: { vaultId: string; rootId: string; deltaLink: string; nodes: Record<string, any> }): void {
+    private saveRemoteDeltaCache(cache: DeltaCache): void {
         this.remoteDeltaCache = cache;
         try {
             window.localStorage.setItem(this.remoteDeltaCacheKey(), JSON.stringify(cache));
@@ -6506,7 +6512,7 @@ export class OneDriveSyncService {
         this.remoteDeltaCache = null;
     }
 
-    private pathFromDeltaNode(node: any, nodes: Record<string, any>, rootId: string): string {
+    private pathFromDeltaNode(node: DeltaNode, nodes: Record<string, DeltaNode>, rootId: string): string {
         if (!node?.name) return "";
         const parts = [String(node.name)];
         const visited = new Set<string>([String(node.id || "")]);
@@ -6535,13 +6541,13 @@ export class OneDriveSyncService {
         // Listing a sync scope must never create it. A missing remote folder
         // is an identity/preflight failure, not permission to POST a new folder.
         // Folder creation remains in separately authorized write paths.
-        const loaded = readOnly
-            ? { vaultId, rootId: "", deltaLink: "", nodes: {} as Record<string, any> }
+        const loaded: DeltaCache = readOnly
+            ? { vaultId, rootId: "", deltaLink: "", nodes: {} }
             : this.loadRemoteDeltaCache();
         const cache = { ...loaded, nodes: { ...(loaded.nodes || {}) } };
         if (forceFull || !cache.deltaLink || !cache.rootId) {
             const root = await this.graph("GET", `/drive/special/approot:/${encodePath(basePath)}`, undefined, undefined, guard).catch((error: any) => {
-                const confirmedNew = this.settings().firstCommitJournal as FirstCommitJournal | undefined;
+                const confirmedNew = this.settings().firstCommitJournal;
                 if (readOnly && error?.status === 404
                     && (this.pendingFirstChoice?.mode === "new"
                         || (confirmedNew?.stage === "REGISTERED"
@@ -6575,7 +6581,7 @@ export class OneDriveSyncService {
                         delete cache.nodes[id];
                         continue;
                     }
-                    const previous = cache.nodes[id] || {};
+                    const previous: Partial<DeltaNode> = cache.nodes[id] || {};
                     cache.nodes[id] = {
                         ...previous,
                         id,
@@ -6619,7 +6625,7 @@ export class OneDriveSyncService {
         {
             const seenPaths = new Map<string, { id: string; etag: string; path: string }>();
             this.remoteIdentityConflict = null;
-            for (const node of Object.values(cache.nodes) as any[]) {
+            for (const node of Object.values(cache.nodes)) {
                 if (node.folder) {
                     if (firstCopy?.folderPaths) {
                         const relative = this.pathFromDeltaNode(node, cache.nodes, cache.rootId);
@@ -6649,8 +6655,8 @@ export class OneDriveSyncService {
         }
         if (!readOnly) this.saveRemoteDeltaCache(cache);
         return Object.values(cache.nodes)
-            .filter((node: any) => !node.folder)
-            .map((node: any) => ({
+            .filter(node => !node.folder)
+            .map(node => ({
                 id: node.id,
                 path: this.pathFromDeltaNode(node, cache.nodes, cache.rootId),
                 name: node.name,
@@ -6676,7 +6682,7 @@ export class OneDriveSyncService {
         // Capture the Microsoft session before any directory/session/journal
         // awaits; a new account cannot inherit this upload URL.
         const sessionGuard: (() => void) | undefined =
-            (this.auth as any).createDispatchGuard?.();
+            this.auth.createDispatchGuard?.();
         sessionGuard?.();
         if (operation) this.assertCurrent(operation);
         if (appRelative && expectedRemote === undefined) {
@@ -6727,11 +6733,11 @@ export class OneDriveSyncService {
                 const message = uncertain
                     ? `条件PUT已发出但结果未知 (HTTP ${response.status})，需只读对账`
                     : await this.fetchError(response, `上传失败 (${response.status})`);
-                const error: any = new Error(message);
-                error.status = response.status;
-                error.retryAfterMs = graphRetryAfterMs(response.headers.get("retry-after"));
-                error.isUnknownCommit = uncertain;
-                throw error;
+                throw Object.assign(new Error(message), {
+                    status: response.status,
+                    retryAfterMs: graphRetryAfterMs(response.headers.get("retry-after")),
+                    isUnknownCommit: uncertain,
+                });
             }
             try {
                 const payload = await response.json();
@@ -7123,7 +7129,7 @@ export class OneDriveSyncService {
         beforeDispatch?: () => void, checkPhysicalPath?: () => Promise<void>,
     ): Promise<Response> {
         const sessionGuard: (() => void) | undefined =
-            (this.auth as any).createDispatchGuard?.();
+            this.auth.createDispatchGuard?.();
         const send = async (token: string) => {
             // Both the OneDrive operation and Microsoft account session must
             // remain valid after awaiting a token or 401 refresh.
@@ -7142,8 +7148,8 @@ export class OneDriveSyncService {
                 headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` },
             });
         };
-        let response = await send(await (this.auth as any).getAccessToken());
-        if (response.status === 401) response = await send(await (this.auth as any).getAccessToken(true));
+        let response = await send(await this.auth.getAccessToken());
+        if (response.status === 401) response = await send(await this.auth.getAccessToken(true));
         return response;
     }
 
@@ -7173,23 +7179,30 @@ export class OneDriveSyncService {
         const response = await this.downloadResponse(`/drive/items/${remote.id}`, scope);
         scope?.assertCurrent();
         if (response.status < 200 || response.status >= 300) {
-            const error: any = new Error(`下载失败：${remote.path} (HTTP ${response.status})`);
-            error.status = response.status;
-            error.retryAfterMs = graphRetryAfterMs(response.headers?.["retry-after"]);
-            error.isMissingFile = response.status === 404;
-            throw error;
+            throw Object.assign(new Error(`下载失败：${remote.path} (HTTP ${response.status})`), {
+                status: response.status,
+                retryAfterMs: graphRetryAfterMs(response.headers?.["retry-after"]),
+                isMissingFile: response.status === 404,
+            });
         }
+        if (!response.arrayBuffer) throw new Error("下载响应缺少文件内容");
         return response.arrayBuffer;
     }
 
-    private async downloadResponse(metadataPath: string, scope?: FirstUploadReadScope): Promise<any> {
+    private async downloadResponse(metadataPath: string, scope?: FirstUploadReadScope): Promise<{
+        status: number;
+        arrayBuffer?: ArrayBuffer;
+        headers?: Record<string, string | null>;
+        text?: string;
+        json?: { error?: { message?: string } } | null;
+    }> {
         scope?.assertCurrent();
         let normalizedEndpoint = metadataPath.trim();
         if (normalizedEndpoint.includes("approot:") && normalizedEndpoint.endsWith(":")) {
             normalizedEndpoint = normalizedEndpoint.slice(0, -1);
         }
         const separator = normalizedEndpoint.includes("?") ? "&" : "?";
-        const metadata = await (this.auth as any).requestGraph(
+        const metadata = await this.auth.requestGraph(
             `${normalizedEndpoint}${separator}$select=@microsoft.graph.downloadUrl`,
             scope ? { beforeDispatch: scope.assertCurrent } : undefined,
         );
@@ -7280,7 +7293,7 @@ export class OneDriveSyncService {
         const localHash = await this.sha256Bytes(data);
         if (firstAndroidReceive) {
             const settings = this.settings();
-            const local = (this.store as SmartMDStore).settings.local;
+            const local = this.store.settings.local;
             if (settings.androidFirstDownload || !remote.id || !remote.etag || data.byteLength !== remote.size) {
                 throw new Error("安卓首次接收存在未决操作或下载版本不可信");
             }
@@ -7300,7 +7313,7 @@ export class OneDriveSyncService {
             throw new Error("安卓端下载暂存位置已占用");
         }
         this.assertCurrent(operation);
-        try {
+        return withStagingCleanup(async () => {
             const writeOptions = remote.mtime ? { mtime: remote.mtime } : undefined;
             await this.app.vault.createBinary(stagingPath, data, writeOptions);
             if (!sameBytes(await this.readPhysicalBinary(stagingPath), data)) {
@@ -7355,7 +7368,7 @@ export class OneDriveSyncService {
                 throw new Error("知识库落地读回校验失败，请重新同步核对");
             }
             return localHash;
-        } finally {
+        }, async () => {
             // Covers successful downloads, precommit errors and partial
             // temporary-file creation. Index visibility is not proof of
             // on-disk deletion: adapter.exists is checked afterward.
@@ -7372,7 +7385,7 @@ export class OneDriveSyncService {
                     safeOneDriveError(cleanupError),
                 );
             }
-        }
+        });
     }
 
     private async readPhysicalBinary(path: string): Promise<ArrayBuffer> {
@@ -7444,7 +7457,7 @@ export class OneDriveSyncService {
         if (!path.startsWith(".trash/smartmd-onedrive/") ||
             !/^\.trash\/smartmd-onedrive\/[a-f0-9-]{36}\//.test(path) ||
             path.split("/").slice(3).join("/") !== relative ||
-            path.split("/").some(part => !part || part === "." || part === ".." || /[\\:\u0000-\u001f]/.test(part))) {
+            path.split("/").some(part => !part || part === "." || part === ".." || hasPathControl(part) || /[\\:]/.test(part))) {
             throw new Error("安卓回收原件路径不可信");
         }
         return path;
@@ -7791,6 +7804,7 @@ export class OneDriveSyncService {
         if (response.status === 404) return null;
         if (response.status < 200 || response.status >= 300) throw new Error(response.json?.error?.message || response.text || `无法读取插件状态 [${path}]`);
         try {
+            if (response.text === undefined) throw new Error("Missing response body");
             return JSON.parse(response.text);
         } catch {
             throw new Error("云端插件状态异常，已暂停同步且未覆盖本地设置");

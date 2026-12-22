@@ -2,6 +2,23 @@ import { localize } from "./localization";
 import { App, Modal, Notice, Platform } from "obsidian";
 import { MicrosoftDeviceCodeChallenge } from "./microsoft-device-flow";
 
+type DesktopHost = {
+    shell?: { openExternal(url: string): Promise<void> };
+    clipboard?: { writeText(text: string): void };
+};
+
+function desktopHost(): DesktopHost | undefined {
+    if (!Platform.isDesktopApp) return;
+    const host = window as Window & { require?: (name: "electron") => DesktopHost };
+    return host.require?.("electron");
+}
+
+export async function openMicrosoftPage(url: string): Promise<void> {
+    const shell = desktopHost()?.shell;
+    if (shell?.openExternal) await shell.openExternal(url);
+    else window.open(url, "_blank");
+}
+
 /** Ephemeral device-authorization dialog. Nothing is saved to plugin data. */
 export class MicrosoftDeviceCodeModal extends Modal {
     private finished = false;
@@ -93,14 +110,7 @@ export class MicrosoftDeviceCodeModal extends Modal {
 
     private async openVerificationPage(uri: string): Promise<void> {
         try {
-            if (Platform.isDesktopApp && typeof (window as any).require === "function") {
-                const shell = (window as any).require("electron")?.shell;
-                if (typeof shell?.openExternal === "function") {
-                    await shell.openExternal(uri);
-                    return;
-                }
-            }
-            window.open(uri, "_blank");
+            await openMicrosoftPage(uri);
         } catch {
             new Notice(localize("无法自动打开微软网页，请复制上方地址到浏览器。"));
         }
@@ -110,11 +120,11 @@ export class MicrosoftDeviceCodeModal extends Modal {
         const clipboard = this.contentEl.ownerDocument.defaultView?.navigator.clipboard;
         if (clipboard?.writeText) {
             await clipboard.writeText(text);
-        } else if (Platform.isDesktopApp && typeof (window as any).require === "function") {
-            (window as any).require("electron").clipboard.writeText(text);
-        } else {
-            throw new Error("clipboard unavailable");
+            return;
         }
+        const native = desktopHost()?.clipboard;
+        if (!native?.writeText) throw new Error("clipboard unavailable");
+        native.writeText(text);
     }
 
     private async copyCode(code: string): Promise<void> {

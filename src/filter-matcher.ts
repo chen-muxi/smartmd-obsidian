@@ -1,5 +1,13 @@
 import { ExternalFilterConfig, FilterRuleItem } from "./types";
 
+/** C0 characters are never valid in a synchronized path component. */
+export function hasPathControl(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        if (value.charCodeAt(i) < 32) return true;
+    }
+    return false;
+}
+
 const IMMUTABLE_DIR_BLACKLIST = new Set([
     ".git",
     ".svn",

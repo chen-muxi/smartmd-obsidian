@@ -439,7 +439,7 @@ export class LibraryControls {
             })));
         for (const range of s.releases) {
             const label = range.access==="protected" ? localize("提取码保护") : range.access==="public" ? localize("公开链接") : localize("权限待刷新");
-            const row = new Setting(container).setName(range.path || localize("整个库")).setDesc(label+" · "+range.url)
+            new Setting(container).setName(range.path || localize("整个库")).setDesc(label+" · "+range.url)
                 .addButton(b => b.setButtonText(localize("复制链接")).onClick(action(() => this.copy(range))))
                 .addButton(b => b.setButtonText(localize("取消发布")).setDisabled(sync.busy).onClick(action(() => this.withdraw(range))));
             if (range.access) {

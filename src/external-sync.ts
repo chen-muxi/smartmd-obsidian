@@ -1,3 +1,4 @@
+import { confirmOperation } from "./publish";
 import { localize, localizeMessage } from "./localization";
 import {
     App,
@@ -9,8 +10,8 @@ import {
     TFolder,
 } from "obsidian";
 import { SmartMDStore } from "./core";
-import { OperationAuthority, RunTicket } from "./operation-authority";
-import { ExternalFilterConfig, FilterRuleItem } from "./types";
+import { OperationAuthority, RunTicket, withStagingCleanup } from "./operation-authority";
+import { ExternalFilterConfig, FilterRuleItem, ExternalFolderBinding } from "./types";
 import { FilterMatcher } from "./filter-matcher";
 
 declare const require: any;
@@ -257,7 +258,7 @@ class BindingPreviewModal extends Modal {
         this.contentEl.createEl("p", { text: localize("知识库位置：{0}", this.preview.targetPath) });
         if (this.preview.conflicts.length) {
             this.contentEl.createEl("p", { text: localize("有 {0} 个潜在冲突。绑定后会暂停这些文档，不会自动覆盖。", this.preview.conflicts.length) });
-            for (const path of this.preview.conflicts.slice(0, 10)) this.contentEl.createEl("div", { text: path });
+            for (const path of this.preview.conflicts.slice(0, 10)) this.contentEl.createDiv({ text: path });
         }
         this.contentEl.createEl("p", { text: localize("首次绑定只从外部导入，不会删除或覆盖任何已有内容。") });
         const actions = this.contentEl.createDiv({ cls: "smartmd-actions" });
@@ -308,7 +309,7 @@ export class ExternalFilterModal extends Modal {
     constructor(
         app: App,
         private service: ExternalSyncService,
-        private binding: any,
+        private binding: ExternalFolderBinding,
         private onSaved?: () => void,
     ) {
         super(app);
@@ -402,7 +403,7 @@ export class ExternalFilterModal extends Modal {
                 row.addClass("smartmd-external-rule");
 
                 // 类型徽章
-                const syntaxBadge = row.createEl("span", {
+                const syntaxBadge = row.createSpan({
                     text: rule.syntax === "exact" ? localize("精确") : rule.syntax === "regex" ? localize("正则") : localize("通配符"),
                 });
                 syntaxBadge.addClass("smartmd-external-rule-syntax");
@@ -410,13 +411,13 @@ export class ExternalFilterModal extends Modal {
                 syntaxBadge.toggleClass("smartmd-external-rule-exact", rule.syntax === "exact");
 
                 // 维度徽章
-                const targetBadge = row.createEl("span", {
+                const targetBadge = row.createSpan({
                     text: rule.target === "folder" ? localize("文件夹") : rule.target === "file" ? localize("文件") : localize("全部"),
                 });
                 targetBadge.addClass("smartmd-external-rule-target");
 
                 // 模式内容
-                const patText = row.createEl("span", { text: rule.pattern });
+                const patText = row.createSpan({ text: rule.pattern });
                 patText.addClass("smartmd-external-rule-pattern");
 
                 // 删除按钮
@@ -477,7 +478,7 @@ export class ExternalFilterModal extends Modal {
         };
 
         // 5. 提示说明
-        const tips = this.contentEl.createEl("div");
+        const tips = this.contentEl.createDiv();
         tips.addClass("smartmd-external-rule-tips");
         tips.createEl("p", {
             text: localize("💡 提示：支持零门槛通配符（* 匹配任意单层字符，** 匹配多级目录，? 匹配单个字符）与精确完全匹配。修改规则会将已同步的受排除知识库镜像移至回收站，不会删除外部源。"),
@@ -575,7 +576,7 @@ export class ExternalSyncManagerModal extends Modal {
             }
             actions.createEl("button", { text: localize("打开恢复区") }).onclick = () => this.service.openRecovery(binding.id);
             actions.createEl("button", { text: localize("解除此文件夹绑定") }).onclick = async () => {
-                const confirmed = window.confirm(
+                const confirmed = await confirmOperation(this.app,
                     localize("确定解除“{0}”的绑定吗？\n\n只会停止这个文件夹的同步，其他同步文件夹会继续运行。外部原文件夹和知识库内现有副本都会保留。", binding.nickname),
                 );
                 if (confirmed) {
@@ -599,7 +600,7 @@ export class ExternalSyncManagerModal extends Modal {
         }
     }
 
-    private openConflicts(binding: any): void {
+    private openConflicts(binding: ExternalFolderBinding): void {
         this.contentEl.empty();
         this.contentEl.createEl("h3", { text: localize("{0} · 冲突中心", binding.nickname) });
         for (const conflict of binding.conflicts || []) {
@@ -628,7 +629,7 @@ export class ExternalSyncManagerModal extends Modal {
         this.contentEl.createEl("button", { text: localize("返回") }).onclick = () => this.render();
     }
 
-    private openPendingDeletions(binding: any): void {
+    private openPendingDeletions(binding: ExternalFolderBinding): void {
         this.contentEl.empty();
         this.contentEl.createEl("h3", { text: binding.nickname + localize(" · 待确认删除") });
         this.contentEl.createEl("p", { text: localize("单端文件缺失不等于允许删除另一端。只有本批次用户明确选择的当前版本才会执行；外部原件移入隐藏恢复备份，知识库副本移入回收站，并保留独立恢复档案。") });
@@ -649,7 +650,7 @@ export class ExternalSyncManagerModal extends Modal {
         this.contentEl.createEl("button", { text: localize("确认本批删除范围"), cls: "mod-cta" }).onclick = async () => {
             const chosen = [...selected];
             if (!chosen.length) { new Notice(localize("请先勾选本批目标")); return; }
-            if (!window.confirm(localize("将按勾选清单移走另一端的真实文件：{0}。操作前会建立恢复档案；确定本次版本与范围吗？", chosen.join("\n")))) return;
+            if (!await confirmOperation(this.app, localize("将按勾选清单移走另一端的真实文件：{0}。操作前会建立恢复档案；确定本次版本与范围吗？", chosen.join("\n")))) return;
             try {
                 await this.service.confirmPendingDeletions(binding.id, chosen, true);
                 new Notice(localize("已按确认清单完成处理，恢复记录已保留"));
@@ -661,7 +662,7 @@ export class ExternalSyncManagerModal extends Modal {
         this.contentEl.createEl("button", { text: localize("取消返回") }).onclick = () => this.render();
     }
 
-    private openPendingExports(binding: any): void {
+    private openPendingExports(binding: ExternalFolderBinding): void {
         this.contentEl.empty();
         this.contentEl.createEl("h3", { text: binding.nickname + localize(" · 审核待写出新稿") });
         this.contentEl.createEl("p", { text: localize("只有本次勾选并确认的版本才会写往外部源目录。外部已有文件、内容变化或磁盘身份改变一律拒绝覆盖。") });
@@ -678,7 +679,7 @@ export class ExternalSyncManagerModal extends Modal {
         this.contentEl.createEl("button", { text: localize("确认所选文件外写"), cls: "mod-cta" }).onclick = async () => {
             const chosen = [...selected];
             if (!chosen.length) { new Notice(localize("请先勾选文件")); return; }
-            if (!window.confirm(localize("仅本次批准向外部目录新建下列 {0} 篇 Markdown（不会覆盖已有文件）：\n{1}\n确认本次写出？", chosen.length, chosen.join("\n")))) return;
+            if (!await confirmOperation(this.app, localize("仅本次批准向外部目录新建下列 {0} 篇 Markdown（不会覆盖已有文件）：\n{1}\n确认本次写出？", chosen.length, chosen.join("\n")))) return;
             try {
                 await this.service.confirmPendingExports(binding.id, chosen, true);
                 new Notice(localize("本批外写已执行，已核对写回内容"));
@@ -690,7 +691,7 @@ export class ExternalSyncManagerModal extends Modal {
         this.contentEl.createEl("button", { text: localize("取消并返回") }).onclick = () => this.render();
     }
 
-    private openRecovery(binding: any): void {
+    private openRecovery(binding: ExternalFolderBinding): void {
         this.contentEl.empty();
         this.contentEl.createEl("h3", { text: localize("{0} · 恢复区", binding.nickname) });
         if (binding.detached === true) {
@@ -734,7 +735,7 @@ export class ExternalSyncManagerModal extends Modal {
                     (item.exportedAt ? localize("已安全导出独立笔记；待确认解决") : localize("已恢复并核验；待确认解决")) });
                 if (!item.resolvedAt) {
                     card.createEl("button", { text: localize("确认恢复问题已解决") }).onclick = async () => {
-                        if (!window.confirm(localize("已逐项核验外部和知识库两端内容？确认后仍保留 7 天安全缓冲。"))) return;
+                        if (!await confirmOperation(this.app, localize("已逐项核验外部和知识库两端内容？确认后仍保留 7 天安全缓冲。"))) return;
                         try { await this.service.confirmRecoveryResolved(binding.id, item.id); this.openRecovery(binding); }
                         catch (e: any) { new Notice(localizeMessage(String(e.message || e)), 8000); }
                     };
@@ -763,7 +764,7 @@ export class ExternalSyncService {
         this.path = require("path") as typeof import("path");
     }
 
-    bindings(): any[] {
+    bindings(): ExternalFolderBinding[] {
         return this.store.settings.local.externalBindings || [];
     }
 
@@ -798,7 +799,7 @@ export class ExternalSyncService {
         new ExternalBindingModal(this.app, this, onAdded).open();
     }
 
-    openFilterModal(binding: any, onSaved?: () => void): void {
+    openFilterModal(binding: ExternalFolderBinding, onSaved?: () => void): void {
         if (!Platform.isDesktopApp) return;
         new ExternalFilterModal(this.app, this, binding, onSaved).open();
     }
@@ -893,7 +894,7 @@ export class ExternalSyncService {
         }
     }
 
-    private async performPendingDeletions(binding: any, relativePaths: string[]): Promise<void> {
+    private async performPendingDeletions(binding: ExternalFolderBinding, relativePaths: string[]): Promise<void> {
         await this.assertBindingRoot(binding);
         const ticket = this.authority.start(binding, binding.externalPath + "|" + binding.targetPath);
         try {
@@ -921,13 +922,13 @@ export class ExternalSyncService {
                         throw new Error("外部原稿归档后读回不匹配，原备份已保留待人工核查");
                     }
                     backup.externalBackupPath = archived;
-                    delete binding.fileStates[relativePath];
+                    delete binding.fileStates?.[relativePath];
                 } else if (item.protectedDelete === "external") {
                     if (current.external || !current.vault || current.vault.hash !== item.vaultHash) {
                         throw new Error("知识库原稿在删除确认前变化：" + relativePath);
                     }
                     await this.createRecovery(binding, relativePath, current.vault.content, "vault");
-                    if (typeof (this.app.vault as any).trash !== "function") {
+                    if (typeof this.app.vault.trash !== "function") {
                         throw new Error("Obsidian回收站不可用，拒绝确认删除");
                     }
                     this.authority.beginFinal(ticket);
@@ -935,8 +936,8 @@ export class ExternalSyncService {
                     if (await digest(recheck) !== current.vault.hash) {
                         throw new Error("知识库正文再次变化，保留原稿");
                     }
-                    await (this.app.vault as any).trash(current.vault.file, false);
-                    delete binding.fileStates[relativePath];
+                    await this.app.vault.trash(current.vault.file, false);
+                    delete binding.fileStates?.[relativePath];
                 } else {
                     throw new Error("未知的待确认删除方向");
                 }
@@ -978,7 +979,7 @@ export class ExternalSyncService {
         }
     }
 
-    private async performPendingExports(binding: any, paths: string[]): Promise<void> {
+    private async performPendingExports(binding: ExternalFolderBinding, paths: string[]): Promise<void> {
         await this.assertBindingRoot(binding);
         const ticket = this.authority.start(binding, binding.externalPath + "|" + binding.targetPath);
         try {
@@ -1008,7 +1009,7 @@ export class ExternalSyncService {
                     throw new Error("外写读回校验失败，需人工核查：" + relativePath);
                 }
                 const stat = await this.fs.promises.stat(dest);
-                binding.fileStates[relativePath] = {
+                (binding.fileStates ??= {})[relativePath] = {
                     externalHash: expected.vaultHash,
                     vaultHash: expected.vaultHash,
                     externalMtimeMs: Math.floor(stat.mtimeMs),
@@ -1052,16 +1053,16 @@ export class ExternalSyncService {
         // Level 2: HTML5 WebkitDirectory 隐式选择器
         try {
             return await new Promise<string>((resolve) => {
-                const input = document.createElement("input");
+                const input = createEl("input");
                 input.type = "file";
-                (input as any).webkitdirectory = true;
+                input.webkitdirectory = true;
                 input.hidden = true;
-                document.body.appendChild(input);
+                input.ownerDocument.body.appendChild(input);
                 input.onchange = () => {
                     const files = input.files;
-                    document.body.removeChild(input);
+                    input.remove();
                     if (!files || files.length === 0) return resolve("");
-                    const firstFile: any = files[0];
+                    const firstFile = files[0] as File & { path?: string };
                     const fullPath: string = firstFile.path || "";
                     const relativePath: string = firstFile.webkitRelativePath || "";
                     if (fullPath && relativePath) {
@@ -1083,7 +1084,7 @@ export class ExternalSyncService {
                     resolve("");
                 };
                 input.oncancel = () => {
-                    document.body.removeChild(input);
+                    input.remove();
                     resolve("");
                 };
                 input.click();
@@ -1197,7 +1198,7 @@ export class ExternalSyncService {
         };
         initialFilterConfig.filterHash = FilterMatcher.computeFilterHash(initialFilterConfig);
 
-        const binding: any = existing || {
+        const binding: ExternalFolderBinding = existing || {
             id: uid("external"),
             nickname,
             externalPath,
@@ -1247,10 +1248,10 @@ export class ExternalSyncService {
                     const vaultContent = await this.app.vault.cachedRead(current);
                     if (vaultContent !== item.content) {
                         const vaultHash = await digest(vaultContent);
-                        const alreadyRecorded = binding.conflicts.some((conflict: any) =>
+                        const alreadyRecorded = (binding.conflicts ??= []).some((conflict: any) =>
                             conflict.relativePath === item.relativePath && conflict.externalHash === item.hash && conflict.vaultHash === vaultHash);
                         if (!alreadyRecorded) {
-                            binding.conflicts.push(await this.makeConflict(binding, item.relativePath, item.content, vaultContent, importTicket));
+                            (binding.conflicts ??= []).push(await this.makeConflict(binding, item.relativePath, item.content, vaultContent, importTicket));
                         }
                         progress?.(++completed, files.length);
                         continue;
@@ -1264,7 +1265,7 @@ export class ExternalSyncService {
                 }
                 const stored = this.app.vault.getAbstractFileByPath(vaultPath);
                 if (!(stored instanceof TFile)) throw new Error(localize("知识库提交后无法找到目标文件"));
-                binding.fileStates[item.relativePath] = {
+                (binding.fileStates ??= {})[item.relativePath] = {
                     externalHash: item.hash,
                     vaultHash: item.hash,
                     externalMtimeMs: item.mtimeMs,
@@ -1276,7 +1277,7 @@ export class ExternalSyncService {
                 progress?.(++completed, files.length);
             }
             this.authority.require(importTicket);
-            binding.status = binding.conflicts.length || conflicts.length ? "conflict" : "active";
+            binding.status = (binding.conflicts ??= []).length || conflicts.length ? "conflict" : "active";
             binding.lastSuccessAt = Date.now();
             binding.lastError = "";
             binding.pendingCount = 0;
@@ -1341,7 +1342,7 @@ export class ExternalSyncService {
         return candidate;
     }
 
-    private async assertBindingRoot(binding: any): Promise<void> {
+    private async assertBindingRoot(binding: ExternalFolderBinding): Promise<void> {
         if (isHiddenNotePath(binding.targetPath)) throw new Error(localize("知识库目标位于隐藏文件夹中，已停止同步。"));
         const actual = await this.canonicalPath(binding.externalPath);
         const stat = await this.fs.promises.stat(actual);
@@ -1433,7 +1434,7 @@ export class ExternalSyncService {
         return output;
     }
 
-    private async scanVault(binding: any, metadataOnly = false): Promise<Map<string, { file: TFile; content: string; hash: string; mtime?: number; size?: number }>> {
+    private async scanVault(binding: ExternalFolderBinding, metadataOnly = false): Promise<Map<string, { file: TFile; content: string; hash: string; mtime?: number; size?: number }>> {
         const result = new Map<string, { file: TFile; content: string; hash: string; mtime?: number; size?: number }>();
         const prefix = `${normalizePath(binding.targetPath)}/`;
         for (const file of this.app.vault.getMarkdownFiles()) {
@@ -1472,7 +1473,7 @@ export class ExternalSyncService {
         return () => { this.organizeHold = false; };
     }
 
-    async syncBinding(binding: any): Promise<void> {
+    async syncBinding(binding: ExternalFolderBinding): Promise<void> {
         if (binding.firstImportPending || this.organizeHold) return;
         const existing = this.syncJobs.get(binding.id);
         if (existing) return await existing;
@@ -1498,9 +1499,9 @@ export class ExternalSyncService {
         }
     }
 
-    private shouldRetryLegacyPause(binding: any): boolean {
+    private shouldRetryLegacyPause(binding: ExternalFolderBinding): boolean {
         const readbackFailed = binding.status === "failed" && binding.lastError === legacyReadbackFailure;
-        const batchPaused = binding.status === "paused" && legacyMissingPause.test(binding.lastError);
+        const batchPaused = binding.status === "paused" && legacyMissingPause.test(binding.lastError || "");
         return (readbackFailed || batchPaused)
             && binding.confirmed === true
             && binding.runAllowed !== true
@@ -1510,7 +1511,7 @@ export class ExternalSyncService {
             && binding.confirmationScope === `${binding.externalPath}|${binding.targetPath}`;
     }
 
-    private async performSyncBinding(binding: any): Promise<void> {
+    private async performSyncBinding(binding: ExternalFolderBinding): Promise<void> {
         if (Platform.isDesktopApp && this.shouldRetryLegacyPause(binding)) {
             try {
                 await this.assertBindingRoot(binding);
@@ -1676,7 +1677,7 @@ export class ExternalSyncService {
                             vaultMtime: verified.vault.file.stat.mtime, vaultSize: verified.vault.file.stat.size };
                         if (waitingConflict) {
                             (binding.legacyResolvedConflicts ||= []).push(waitingConflict);
-                            binding.conflicts = binding.conflicts.filter((item: any) => item !== waitingConflict);
+                            binding.conflicts = (binding.conflicts || []).filter((item: any) => item !== waitingConflict);
                         }
                     } else if (ext && !local) {
                         if (old?.pendingDeletion === "vault") {
@@ -1729,7 +1730,7 @@ export class ExternalSyncService {
                             } else if (await this.recycleMissingExternalMirror(binding, relativePath, old, fresh, ticket)) {
                                 trashedFiles++;
                             } else {
-                                next[relativePath] = binding.fileStates[relativePath];
+                                next[relativePath] = binding.fileStates?.[relativePath] ?? old;
                                 trashFailures++;
                             }
                         } else {
@@ -1815,7 +1816,7 @@ export class ExternalSyncService {
         }
     }
 
-    private async reconcileBaseline(binding: any, ticket: RunTicket): Promise<void> {
+    private async reconcileBaseline(binding: ExternalFolderBinding, ticket: RunTicket): Promise<void> {
         // Never prune a Vault mirror while the source directory identity is
         // unknown, even if a filter rule changed.
         await this.assertBindingRoot(binding);
@@ -1892,7 +1893,7 @@ export class ExternalSyncService {
                 if (isDirty) {
                     await this.createRecovery(binding, relPath, localContent, "vault");
                 }
-                if (typeof (this.app.vault as any).trash !== "function") {
+                if (typeof this.app.vault.trash !== "function") {
                     throw new Error("宿主回收站不可用，已停止规则收敛");
                 }
                 await this.assertBindingRoot(binding);
@@ -1912,7 +1913,7 @@ export class ExternalSyncService {
                 try {
                     await this.app.vault.trash(file, false);
                     prunedCount++;
-                    delete binding.fileStates[relPath];
+                    delete binding.fileStates?.[relPath];
                 } finally {
                     this.authority.finishFinal(ticket);
                 }
@@ -2038,7 +2039,7 @@ export class ExternalSyncService {
                 status: "detached",
                 confirmed: false,
                 runAllowed: false,
-                recoveryItems: [...binding.recoveryItems],
+                recoveryItems: [...(binding.recoveryItems || [])],
             });
         }
         const index = this.bindings().findIndex((item) => item.id === id);
@@ -2094,7 +2095,7 @@ export class ExternalSyncService {
     }
 
     private async makeConflict(
-        binding: any,
+        binding: ExternalFolderBinding,
         relativePath: string,
         externalContent: string | null,
         vaultContent: string | null,
@@ -2173,7 +2174,7 @@ export class ExternalSyncService {
     }
 
     private async keepBoth(
-        binding: any,
+        binding: ExternalFolderBinding,
         conflict: any,
         externalContent: string,
         vaultContent: string,
@@ -2186,92 +2187,92 @@ export class ExternalSyncService {
         const stagedForExternal = stagingRoot + "/to-external.md";
         // Preflight failures (name collisions, stale decisions) and later
         // partial commits must not leave untracked hidden staging copies.
-        try {
-        await this.createHiddenMarkdown(stagedForVault, externalContent);
-        await this.createHiddenMarkdown(stagedForExternal, vaultContent);
-        const vaultRelativePath = this.siblingPath(conflict.relativePath, "外部版本");
-        const externalRelativePath = this.siblingPath(conflict.relativePath, "知识库版本");
-        const vaultVisiblePath = normalizePath(`${binding.targetPath}/${vaultRelativePath}`);
-        const externalVisiblePath = this.path.join(
-            binding.externalPath,
-            ...externalRelativePath.split("/"),
-        );
-        const stillBound = async (): Promise<boolean> => {
-            if (!this.isCurrent(binding, ticket)) return false;
-            const pair = await this.currentPair(binding, conflict.relativePath);
-            return pair.external?.hash === conflict.externalHash
-                && pair.vault?.hash === conflict.vaultHash;
-        };
-        if (!await stillBound()) {
-            throw new Error("冲突内容或运行许可已变化，保留双方未执行");
-        }
-        if (
-            this.app.vault.getAbstractFileByPath(vaultVisiblePath)
-            || await this.fs.promises.stat(externalVisiblePath).then(() => true).catch(() => false)
-        ) {
-            throw new Error("保留双方的目标副本已存在，未覆盖任何内容");
-        }
-
-        binding.status = "syncing";
-        binding.lastError = "正在完成“保留双方”";
-        await this.store.save();
-        this.authority.beginFinal(ticket);
-        let createdVault: TFile | null = null;
-        let createdExternal = false;
-        const previousConflicts = [...(binding.conflicts || [])];
-        const previousFileState = binding.fileStates?.[conflict.relativePath];
-        try {
-            if (!await stillBound()) throw new Error("最终落地前状态已变化");
-            await this.ensureVaultFolder(vaultVisiblePath);
-            createdVault = await this.app.vault.create(
-                vaultVisiblePath,
-                await this.readHiddenMarkdown(stagedForVault),
+        return withStagingCleanup(async () => {
+            await this.createHiddenMarkdown(stagedForVault, externalContent);
+            await this.createHiddenMarkdown(stagedForExternal, vaultContent);
+            const vaultRelativePath = this.siblingPath(conflict.relativePath, "外部版本");
+            const externalRelativePath = this.siblingPath(conflict.relativePath, "知识库版本");
+            const vaultVisiblePath = normalizePath(`${binding.targetPath}/${vaultRelativePath}`);
+            const externalVisiblePath = this.path.join(
+                binding.externalPath,
+                ...externalRelativePath.split("/"),
             );
-            if (!await stillBound()) throw new Error("第一份副本完成后状态已变化");
-            await this.fs.promises.mkdir(this.path.dirname(externalVisiblePath), { recursive: true });
-            await this.fs.promises.writeFile(
-                externalVisiblePath,
-                await this.readHiddenMarkdown(stagedForExternal),
-                { encoding: "utf8", flag: "wx" },
-            );
-            createdExternal = true;
-            if (!await stillBound()) throw new Error("第二份副本完成后状态已变化");
-
-            binding.conflicts = previousConflicts.filter((item: any) => item.id !== conflict.id);
-            binding.fileStates = binding.fileStates || {};
-            binding.fileStates[conflict.relativePath] = {
-                externalHash: conflict.externalHash,
-                vaultHash: conflict.vaultHash,
+            const stillBound = async (): Promise<boolean> => {
+                if (!this.isCurrent(binding, ticket)) return false;
+                const pair = await this.currentPair(binding, conflict.relativePath);
+                return pair.external?.hash === conflict.externalHash
+                    && pair.vault?.hash === conflict.vaultHash;
             };
-            binding.status = binding.conflicts.length ? "conflict" : "active";
-            binding.lastError = "";
-            await this.store.save();
+            if (!await stillBound()) {
+                throw new Error("冲突内容或运行许可已变化，保留双方未执行");
+            }
+            if (
+                this.app.vault.getAbstractFileByPath(vaultVisiblePath)
+                || await this.fs.promises.stat(externalVisiblePath).then(() => true).catch(() => false)
+            ) {
+                throw new Error("保留双方的目标副本已存在，未覆盖任何内容");
+            }
 
-            await this.removeHiddenMarkdown(stagedForVault);
-            await this.removeHiddenMarkdown(stagedForExternal);
-            await this.cleanupConflictCopies(conflict);
-        } catch (error) {
-            if (createdExternal) {
-                await this.fs.promises.unlink(externalVisiblePath).catch(() => {});
-            }
-            if (createdVault) {
-                await this.app.fileManager.trashFile(createdVault).catch(() => {});
-            }
-            binding.conflicts = previousConflicts;
-            binding.fileStates = binding.fileStates || {};
-            if (previousFileState) {
-                binding.fileStates[conflict.relativePath] = previousFileState;
-            } else {
-                delete binding.fileStates[conflict.relativePath];
-            }
-            if (this.isCurrent(binding, ticket)) {
-                binding.status = "conflict";
-                binding.lastError = error instanceof Error ? error.message : "保留双方未完成";
+            binding.status = "syncing";
+            binding.lastError = "正在完成“保留双方”";
+            await this.store.save();
+            this.authority.beginFinal(ticket);
+            let createdVault: TFile | null = null;
+            let createdExternal = false;
+            const previousConflicts = [...(binding.conflicts || [])];
+            const previousFileState = binding.fileStates?.[conflict.relativePath];
+            try {
+                if (!await stillBound()) throw new Error("最终落地前状态已变化");
+                await this.ensureVaultFolder(vaultVisiblePath);
+                createdVault = await this.app.vault.create(
+                    vaultVisiblePath,
+                    await this.readHiddenMarkdown(stagedForVault),
+                );
+                if (!await stillBound()) throw new Error("第一份副本完成后状态已变化");
+                await this.fs.promises.mkdir(this.path.dirname(externalVisiblePath), { recursive: true });
+                await this.fs.promises.writeFile(
+                    externalVisiblePath,
+                    await this.readHiddenMarkdown(stagedForExternal),
+                    { encoding: "utf8", flag: "wx" },
+                );
+                createdExternal = true;
+                if (!await stillBound()) throw new Error("第二份副本完成后状态已变化");
+
+                binding.conflicts = previousConflicts.filter((item: any) => item.id !== conflict.id);
+                binding.fileStates = binding.fileStates || {};
+                binding.fileStates[conflict.relativePath] = {
+                    externalHash: conflict.externalHash,
+                    vaultHash: conflict.vaultHash,
+                };
+                binding.status = binding.conflicts.length ? "conflict" : "active";
+                binding.lastError = "";
                 await this.store.save();
+
+                await this.removeHiddenMarkdown(stagedForVault);
+                await this.removeHiddenMarkdown(stagedForExternal);
+                await this.cleanupConflictCopies(conflict);
+            } catch (error) {
+                if (createdExternal) {
+                    await this.fs.promises.unlink(externalVisiblePath).catch(() => {});
+                }
+                if (createdVault) {
+                    await this.app.fileManager.trashFile(createdVault).catch(() => {});
+                }
+                binding.conflicts = previousConflicts;
+                binding.fileStates = binding.fileStates || {};
+                if (previousFileState) {
+                    binding.fileStates[conflict.relativePath] = previousFileState;
+                } else {
+                    delete binding.fileStates[conflict.relativePath];
+                }
+                if (this.isCurrent(binding, ticket)) {
+                    binding.status = "conflict";
+                    binding.lastError = error instanceof Error ? error.message : "保留双方未完成";
+                    await this.store.save();
+                }
+                throw error;
             }
-            throw error;
-        }
-        } finally {
+        }, async () => {
             let stagingCleanupError: unknown = null;
             for (const stagePath of [stagedForVault, stagedForExternal]) {
                 try {
@@ -2283,7 +2284,7 @@ export class ExternalSyncService {
             if (stagingCleanupError) {
                 throw new Error("保留双方的隐藏暂存未能彻底清理：" + String(stagingCleanupError));
             }
-        }
+        });
     }
 
     async resolveConflict(bindingId: string, conflictId: string, choice: "external" | "vault" | "both"): Promise<void> {
@@ -2327,9 +2328,9 @@ export class ExternalSyncService {
         const vaultExists = conflict.vaultExists !== false;
         if (!externalExists || !vaultExists) {
             if (!externalExists && !vaultExists) {
-                delete binding.fileStates[conflict.relativePath];
+                delete binding.fileStates?.[conflict.relativePath];
             } else if (choice === "both") {
-                binding.fileStates[conflict.relativePath] = {
+                (binding.fileStates ??= {})[conflict.relativePath] = {
                     externalExists,
                     vaultExists,
                     externalHash: conflict.externalHash,
@@ -2345,7 +2346,7 @@ export class ExternalSyncService {
                     this.authority.beginFinal(ticket);
                     await this.app.fileManager.trashFile(fresh.vault.file);
                 }
-                delete binding.fileStates[conflict.relativePath];
+                delete binding.fileStates?.[conflict.relativePath];
             } else if (choice === "vault" && !vaultExists) {
                 if (fresh.external) {
                     const recovery = await this.createRecovery(binding, conflict.relativePath, fresh.external.content, "external");
@@ -2357,7 +2358,7 @@ export class ExternalSyncService {
                         () => this.authority.beginFinal(ticket),
                     );
                 }
-                delete binding.fileStates[conflict.relativePath];
+                delete binding.fileStates?.[conflict.relativePath];
             } else {
                 const selectedContent = choice === "external"
                     ? fresh.external?.content
@@ -2374,12 +2375,12 @@ export class ExternalSyncService {
                     );
                 }
                 const selectedHash = await digest(selectedContent);
-                binding.fileStates[conflict.relativePath] = {
+                (binding.fileStates ??= {})[conflict.relativePath] = {
                     externalHash: selectedHash,
                     vaultHash: selectedHash,
                 };
             }
-            binding.conflicts = binding.conflicts.filter((item: any) => item.id !== conflict.id);
+            binding.conflicts = (binding.conflicts || []).filter((item: any) => item.id !== conflict.id);
             binding.status = binding.conflicts.length ? "conflict" : "active";
             binding.lastError = "";
             await this.cleanupConflictCopies(conflict);
@@ -2435,7 +2436,7 @@ export class ExternalSyncService {
             );
         }
         if (!this.authority.isFinalizing(ticket)) this.authority.require(ticket);
-        binding.conflicts = binding.conflicts.filter((item: any) => item.relativePath !== conflict.relativePath);
+        binding.conflicts = (binding.conflicts || []).filter((item: any) => item.relativePath !== conflict.relativePath);
         const resolvedHash = await digest(choice === "external" ? externalContent : vaultContent);
         binding.fileStates = binding.fileStates || {};
         binding.fileStates[conflict.relativePath] = { externalHash: resolvedHash, vaultHash: resolvedHash };
@@ -2447,11 +2448,11 @@ export class ExternalSyncService {
         }
     }
 
-    private recoveryScope(binding: any): string {
+    private recoveryScope(binding: ExternalFolderBinding): string {
         return this.pathKey(binding.canonicalExternalPath || binding.externalPath);
     }
 
-    private async recoveryDirectory(binding: any, create: boolean): Promise<string> {
+    private async recoveryDirectory(binding: ExternalFolderBinding, create: boolean): Promise<string> {
         const base = process.env.LOCALAPPDATA;
         const vault = (this.app.vault.adapter as { getBasePath?: () => string }).getBasePath?.();
         if (!base || !this.path.isAbsolute(base) || !vault) throw new Error("恢复区位置不可用");
@@ -2478,13 +2479,13 @@ export class ExternalSyncService {
         return root;
     }
 
-    private recoveryFileName(binding: any, id: string): string {
+    private recoveryFileName(binding: ExternalFolderBinding, id: string): string {
         const owner = String(binding.bindingId || binding.id || "");
         if (!/^[a-zA-Z0-9_-]+$/.test(owner) || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("恢复路径身份不可信");
         return owner + "_" + id + ".md";
     }
 
-    private async readRecoveryContent(binding: any, item: any): Promise<string> {
+    private async readRecoveryContent(binding: ExternalFolderBinding, item: any): Promise<string> {
         const id = String(item.id || "");
         const owner = String(binding.bindingId || binding.id || "");
         const name = this.recoveryFileName(binding, id);
@@ -2516,13 +2517,13 @@ export class ExternalSyncService {
         return this.readRecoveryContent(binding, item);
     }
 
-    private createRecovery(binding: any, relativePath: string, content: string, source: "external" | "vault", overwrite = false): Promise<any> {
+    private createRecovery(binding: ExternalFolderBinding, relativePath: string, content: string, source: "external" | "vault", overwrite = false): Promise<any> {
         const job = this.recoveryQueue.then(() => this.writeRecovery(binding, relativePath, content, source, overwrite));
         this.recoveryQueue = job.then(() => undefined, () => undefined);
         return job;
     }
 
-    private async writeRecovery(binding: any, relativePath: string, content: string, source: "external" | "vault", overwrite: boolean): Promise<any> {
+    private async writeRecovery(binding: ExternalFolderBinding, relativePath: string, content: string, source: "external" | "vault", overwrite: boolean): Promise<any> {
         if (!this.knownBindings().includes(binding)) throw new Error("恢复档案绑定已变化");
         const records: any[] = binding.recoveryItems ||= [];
         const contentHash = await digest(content);
@@ -2628,7 +2629,7 @@ export class ExternalSyncService {
         }
     }
 
-    private async performRestore(binding: any, item: any): Promise<void> {
+    private async performRestore(binding: ExternalFolderBinding, item: any): Promise<void> {
         // Approval for one recovery file must never renew an unconfirmed,
         // paused, detached or scope-changed binding's ongoing sync license.
         if (binding.recoveryInProgress && binding.recoveryInProgress !== item.id) {
@@ -2652,7 +2653,7 @@ export class ExternalSyncService {
         if (!FilterMatcher.isFileAccepted(relativePath, binding.filterConfig)) throw new Error("恢复目标已被当前同步规则排除");
         await this.assertBindingRoot(binding);
         const current = await this.currentPair(binding, relativePath);
-        if (!window.confirm(localize("恢复“{0}”到两端原位置？现有版本会先保存到恢复区。", relativePath))) return;
+        if (!await confirmOperation(this.app, localize("恢复“{0}”到两端原位置？现有版本会先保存到恢复区。", relativePath))) return;
         if (!this.bindingAuthorized(binding)) throw new Error("恢复操作授权已失效，未写入任何目标");
         const approvedExternal = current.external || undefined;
         let approvedVault = current.vault || undefined;
@@ -2820,7 +2821,7 @@ export class ExternalSyncService {
         void this.authority.shutdown();
     }
 
-    private isCurrent(binding: any, ticket: RunTicket): boolean {
+    private isCurrent(binding: ExternalFolderBinding, ticket: RunTicket): boolean {
         return this.authority.isCurrent(ticket)
             && ticket.state === binding
             && (this.canRun(binding)
@@ -2828,17 +2829,17 @@ export class ExternalSyncService {
             && this.knownBindings().includes(binding);
     }
 
-    private canRun(binding: any): boolean {
+    private canRun(binding: ExternalFolderBinding): boolean {
         return !binding.recoveryInProgress && !binding.firstImportPending
             && this.firstImportTicket?.state !== binding && this.bindingAuthorized(binding);
     }
 
-    private bindingAuthorized(binding: any): boolean {
+    private bindingAuthorized(binding: ExternalFolderBinding): boolean {
         return this.authority.canRun(binding)
             && binding.confirmationScope === `${binding.externalPath}|${binding.targetPath}`;
     }
 
-    private async assertSafeExternalRelativePath(binding: any, relativePath: string): Promise<void> {
+    private async assertSafeExternalRelativePath(binding: ExternalFolderBinding, relativePath: string): Promise<void> {
         const parts = relativePath.replace(/\\/g, "/").split("/");
         if (!parts.length || parts.some((part) =>
             !part || part === "." || part === ".." || part.includes(":")) ||
@@ -2866,7 +2867,7 @@ export class ExternalSyncService {
     }
 
     private async recycleMissingExternalMirror(
-        binding: any,
+        binding: ExternalFolderBinding,
         relativePath: string,
         baseline: any,
         observed: Awaited<ReturnType<ExternalSyncService["currentPair"]>>,
@@ -2889,7 +2890,7 @@ export class ExternalSyncService {
 
         // If the app exits during the OS move, never recycle a copy the user may have restored.
         this.authority.beginFinal(ticket);
-        binding.fileStates[relativePath] = { ...baseline, systemRecycleStarted: true };
+        (binding.fileStates ??= {})[relativePath] = { ...baseline, systemRecycleStarted: true };
         await this.store.save();
         let recycled = false;
         let pathStillExists = true;
@@ -2904,8 +2905,8 @@ export class ExternalSyncService {
             }
             return recycled;
         } finally {
-            if (recycled) delete binding.fileStates[relativePath];
-            else if (pathStillExists) binding.fileStates[relativePath] = baseline;
+            if (recycled) delete binding.fileStates?.[relativePath];
+            else if (pathStillExists) (binding.fileStates ??= {})[relativePath] = baseline;
             await this.store.save();
         }
     }
@@ -2915,7 +2916,7 @@ export class ExternalSyncService {
         throw error;
     }
 
-    private async currentPair(binding: any, relativePath: string): Promise<{
+    private async currentPair(binding: ExternalFolderBinding, relativePath: string): Promise<{
         external: ScannedFile | null;
         vault: { file: TFile; content: string; hash: string } | null;
     }> {
@@ -2995,7 +2996,7 @@ export class ExternalSyncService {
         permit: () => boolean = () => true,
         validate: () => Promise<boolean> = async () => true,
         enterFinal: () => void = () => {},
-        backupContext?: { binding: any; relativePath: string },
+        backupContext?: { binding: ExternalFolderBinding; relativePath: string },
     ): Promise<void> {
         await this.fs.promises.mkdir(this.path.dirname(destination), { recursive: true });
         const readOriginal = async (): Promise<string | null> => {
@@ -3009,7 +3010,7 @@ export class ExternalSyncService {
         const original = await readOriginal();
         const temporary = destination + ".smartkeep-stage-" + uid("commit") + ".tmp";
         let temporaryMayBeOurs = false;
-        try {
+        return withStagingCleanup(async () => {
             // Exclusive create means EEXIST refers to someone else's file.
             // Other write errors may leave partial bytes that must be cleaned.
             try {
@@ -3074,7 +3075,7 @@ export class ExternalSyncService {
                 backup.replacedAt = Date.now();
                 backup.replacementVerified = true;
             }
-        } finally {
+        }, async () => {
             if (temporaryMayBeOurs) {
                 try {
                     await this.fs.promises.unlink(temporary);
@@ -3084,11 +3085,11 @@ export class ExternalSyncService {
                     }
                 }
             }
-        }
+        });
     }
 
     private async stageVaultWrite(
-        binding: any,
+        binding: ExternalFolderBinding,
         relativePath: string,
         content: string,
         ticket: RunTicket,
@@ -3204,7 +3205,7 @@ export class ExternalSyncService {
     }
 
     private async stageExternalDelete(
-        binding: any,
+        binding: ExternalFolderBinding,
         relativePath: string,
         source: string,
         permit: () => boolean,
